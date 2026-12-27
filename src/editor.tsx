@@ -754,7 +754,7 @@ export function Editor({
     if (!pending.current) return
     const { id, last } = pending.current
     pending.current = null
-    const row = document.getElementById('b' + id)
+    const row = root.current?.querySelector<HTMLElement>('#' + CSS.escape('b' + id))
     const el = row?.querySelector<HTMLElement>('.rich,input:not([type=checkbox])')
     row?.scrollIntoView({ block: 'nearest' })
     el?.focus()
@@ -882,7 +882,7 @@ export function Editor({
     const s = getSelection()
     if (!s?.rangeCount || s.isCollapsed) return
     const r = s.getRangeAt(0)
-    const row = document.getElementById('b' + format.blockId)
+    const row = root.current?.querySelector<HTMLElement>('#' + CSS.escape('b' + format.blockId))
     const rich = row?.querySelector<HTMLElement>('.rich')
     if (!rich || !rich.contains(r.commonAncestorContainer)) return
 
@@ -931,6 +931,7 @@ export function Editor({
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       if (!e.clipboardData?.files.length || !(e.target as Element).matches('.title,body')) return
+      if (document.querySelector('.templateEditor')) return
       e.preventDefault()
       attach([...e.clipboardData.files], bs.at(-1)?.id || '')
     }

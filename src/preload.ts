@@ -9,7 +9,16 @@ const api: Bridge = {
   download: (a) => ipcRenderer.invoke('download', a),
   open: (url) => ipcRenderer.invoke('url', url),
   folder: () => ipcRenderer.invoke('folder'),
-  onClosing: (cb) => ipcRenderer.on('flush', () => cb()),
+  onClosing: (cb) => {
+    ipcRenderer.on('flush', () => cb())
+    ipcRenderer.send('flush-ready')
+  },
+  windowAction: (action) => ipcRenderer.invoke('window-action', action),
+  onMaximized: (cb) => {
+    const listener = (_: Electron.IpcRendererEvent, value: boolean) => cb(value)
+    ipcRenderer.on('window-maximized', listener)
+    return () => ipcRenderer.removeListener('window-maximized', listener)
+  },
   close: () => ipcRenderer.send('ready-to-close'),
   // Phase 2
   revisions: (noteId) => ipcRenderer.invoke('revisions', noteId),
@@ -59,6 +68,7 @@ const api: Bridge = {
   savedSearchesDelete: (id) => ipcRenderer.invoke('saved-searches-delete', id),
   templatesList: () => ipcRenderer.invoke('templates-list'),
   templatesCreate: (input) => ipcRenderer.invoke('templates-create', input),
+  templatesUpdate: (id, input) => ipcRenderer.invoke('templates-update', id, input),
   templatesDelete: (id) => ipcRenderer.invoke('templates-delete', id),
   templatesApply: (id, opts) => ipcRenderer.invoke('templates-apply', id, opts),
   backlinks: (noteId) => ipcRenderer.invoke('backlinks', noteId),

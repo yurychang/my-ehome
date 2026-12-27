@@ -368,6 +368,10 @@ export async function startCoreHttpServer(
           return sendJson(res, 201, core.userTemplatesCreate(body as never))
         }
         m = sub.match(/^\/templates\/([^/]+)$/)
+        if (method === 'PUT' && m) {
+          const body = await readJsonBody(req)
+          return sendJson(res, 200, core.userTemplatesUpdate(decodeURIComponent(m[1]), body as never))
+        }
         if (method === 'DELETE' && m) {
           core.userTemplatesDelete(decodeURIComponent(m[1]))
           return sendJson(res, 200, { ok: true })

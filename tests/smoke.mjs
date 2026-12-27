@@ -102,6 +102,7 @@ try {
   await action('垃圾桶')
   await click('.deleted button')
   assert.equal(await w.locator('.title').inputValue(), '東北角散步')
+  await action('在根目錄新增')
   await action('新增筆記')
   await w.locator('.title').fill('旅程紀錄')
   await action('新增區塊')
@@ -112,19 +113,37 @@ try {
   await action('新增區塊')
   await action('表格')
   await w.locator('td input').first().fill('福隆')
+  await action('在根目錄新增')
   await action('新增資料夾')
   await w.locator('form input').fill('生活')
   await press('Enter')
   const selectedTreeRows = w.locator('nav .node.active .grow')
-  assert.deepEqual(await selectedTreeRows.allTextContents(), ['生活'])
-  assert.equal(await w.locator('.title').inputValue(), '旅程紀錄')
-  await action('關閉列表')
   assert.deepEqual(await selectedTreeRows.allTextContents(), ['旅程紀錄'])
+  assert.equal(await w.locator('.title').inputValue(), '旅程紀錄')
+  const editorWidth = await w.locator('main').evaluate(el => el.clientWidth)
   await click('nav .grow:has-text("生活")')
-  assert.deepEqual(await selectedTreeRows.allTextContents(), ['生活'])
+  assert.equal(await w.locator('.listing').count(), 0)
+  await action('摘要列表')
+  assert.equal(await w.locator('aside .listing').count(), 1)
+  assert.equal(await w.locator('main').evaluate(el => el.clientWidth), editorWidth)
+  await action('返回筆記樹')
+  assert.deepEqual(await selectedTreeRows.allTextContents(), ['旅程紀錄'])
   await action('筆記選單')
   await action('移動')
   await click('.results button:has-text("生活")')
+  const nestedNote = w.locator('nav .nested .grow[title="旅程紀錄"]')
+  await nestedNote.waitFor()
+  await click('nav .grow:has-text("生活")')
+  await nestedNote.waitFor({ state: 'hidden' })
+  await click('nav .grow:has-text("生活")')
+  await nestedNote.waitFor()
+  await action('切換側邊欄')
+  assert.equal(await w.locator('aside').count(), 0)
+  await action('切換側邊欄')
+  await nestedNote.waitFor()
+  assert.equal(await w.locator('.brand').evaluate(el => el.offsetHeight), await w.locator('.work > header').evaluate(el => el.offsetHeight))
+  await w.waitForTimeout(1050)
+  await clip('sidebar-tree')
   await action('筆記選單')
   await action('新增子頁面')
   await w.locator('.title').fill('火車時刻')
@@ -139,18 +158,18 @@ try {
   await click('.reference')
   assert.equal(await w.locator('.title').inputValue(), '東北角散步')
   const dimensions = await w.evaluate(() => {
-    const nav = [...document.querySelectorAll('nav .sec')].map((e) => [
+    const nav = [...document.querySelectorAll('nav .sec, footer button')].map((e) => [
       e.textContent,
       e.getBoundingClientRect().left,
     ])
     return [
       document.querySelector('.brand').offsetHeight,
       document.querySelector('.search').offsetHeight,
-      nav.slice(-2),
+      nav,
     ]
   })
   console.log('品牌列、搜尋列與標籤和垃圾桶位置', dimensions)
-  assert.equal(dimensions[2][0][1], dimensions[2][1][1])
+  assert.equal(new Set(dimensions[2].map(([, left]) => left)).size, 1)
   console.log(
     '視窗重開、主色與主題、搜尋、巢狀勾選、標籤、回收還原、附件、資料夾、子頁面與表格通過',
   )

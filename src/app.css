@@ -127,7 +127,7 @@ aside {
   display: flex;
   flex-direction: column;
   position: relative;
-  background: var(--side);
+  background: color-mix(in srgb, var(--side) 65%, var(--paper));
   border-right: 1px solid var(--stroke);
   font-size: 13px;
 }
@@ -136,7 +136,7 @@ header {
   align-items: center;
 }
 .brand {
-  height: 48px;
+  height: 40px;
   flex: none;
   padding: 0 12px;
   gap: 8px;
@@ -144,18 +144,22 @@ header {
   font-size: 15px;
   letter-spacing: -0.36px;
 }
+.brand button {
+  margin-left: auto;
+  color: var(--muted);
+}
 .brand > svg {
   width: 22px;
   height: 22px;
 }
 .search {
-  margin: 0 11px 7px;
+  margin: 6px 10px 10px;
   justify-content: start;
   background: var(--paper);
   border: 1px solid var(--stroke);
   padding: 4px 8px;
-  height: 30px;
-  min-height: 30px;
+  height: 32px;
+  min-height: 32px;
   color: var(--muted);
   font-size: 12.5px;
   flex: none;
@@ -184,11 +188,12 @@ main,
 }
 nav {
   flex: 1;
-  padding: 0 9px 16px;
+  padding: 0 8px 16px;
 }
 nav section {
-  margin-top: 15px;
+  margin-top: 18px;
 }
+.templateNav,
 nav .sec,
 .node,
 footer,
@@ -203,8 +208,14 @@ footer,
   align-items: center;
 }
 .sec {
-  gap: 1px;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
+}
+.templateNav > button:last-child,
+.sec > button:last-child:not([aria-expanded]) {
+  padding: 4px;
+  margin-right: 2px;
+  min-height: 24px;
+  color: var(--muted);
 }
 .sec > button:first-child,
 .wide,
@@ -214,17 +225,18 @@ footer,
 }
 .sec > button,
 .wide {
-  gap: 9px;
-  color: var(--muted);
+  gap: 8px;
+  color: var(--txt);
   font-weight: 500;
   font-size: 13px;
   padding: 5px 8px;
 }
 .sec > button[aria-expanded] {
+  color: var(--muted);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   background: transparent;
-  gap: 6px;
+  gap: 4px;
 }
 .sec > button[aria-expanded]:focus-visible {
   outline: none;
@@ -240,11 +252,8 @@ footer,
   outline: 2px solid var(--ink);
   outline-offset: 1px;
 }
-.sec small {
+.wide small {
   margin-left: auto;
-}
-.sec > button.active {
-  color: var(--ink);
 }
 .sec button:hover,
 .wide:hover {
@@ -252,6 +261,13 @@ footer,
 }
 .wide {
   width: 100%;
+  min-height: 32px;
+}
+.wide svg {
+  color: var(--muted);
+}
+.tagNav .wide {
+  font-weight: 400;
 }
 .favorite {
   padding-left: 20px;
@@ -277,16 +293,17 @@ footer,
   width: auto;
   flex: 1;
   padding: 3px 2px;
+  gap: 8px;
 }
 .node .spacer {
   width: 19px;
 }
 .node .more {
-  visibility: hidden;
+  opacity: 0;
   margin-right: 3px;
 }
 .node:is(:hover, :focus-within) .more {
-  visibility: visible;
+  opacity: 1;
 }
 .node:hover:not(.active) {
   background: var(--hover);
@@ -301,18 +318,22 @@ footer,
 .node > .grow:focus-visible {
   outline: none;
 }
-.node.active svg,
-.node .grow .folderIcon {
+.node.active svg {
   color: var(--ink);
 }
-.folderIcon {
-  fill: var(--wash);
+.node.active {
+  background: color-mix(in srgb, var(--txt) 9%, transparent);
+  color: var(--txt);
+  font-weight: 500;
 }
 .nested {
-  margin-left: 12px;
+  margin-left: 10px;
+  padding-left: 5px;
   border-left: 1px solid var(--stroke);
 }
-.node.drop {
+.node.drop-before { box-shadow: 0 -2px var(--ink); }
+.node.drop-after { box-shadow: 0 2px var(--ink); }
+.node.drop-inside {
   box-shadow: inset 0 0 0 1px var(--ink);
   background: var(--wash);
 }
@@ -345,11 +366,10 @@ button.tag:focus-visible {
   outline-offset: 1px;
 }
 footer {
+  flex-direction: column;
+  flex: none;
   border-top: 1px solid var(--stroke);
-  padding: 7px 9px;
-}
-footer .badge {
-  margin-left: auto;
+  padding: 8px;
 }
 .resizer {
   width: 6px;
@@ -374,8 +394,8 @@ footer .badge {
 .work > header,
 .info header,
 .listing header {
-  height: 48px;
-  padding: 0 16px;
+  height: 40px;
+  padding: 0 12px;
   color: var(--muted);
   gap: 3px;
   flex: none;
@@ -414,7 +434,16 @@ footer .badge {
   color: #d99728;
   fill: #f3b040;
 }
-.listing,
+.listing {
+  flex: 1;
+  min-height: 0;
+  padding: 0 9px 20px;
+}
+aside .listing > header {
+  background: var(--side);
+}
+.branch { min-width: 145px; }
+.node .createChild { margin-right: 0; }
 .info {
   width: 234px;
   flex: none;
@@ -843,7 +872,6 @@ input[type='color'] {
   font-weight: 600;
 }
 @media (max-width: 1030px) {
-  .listing,
   .info {
     width: 202px;
   }
@@ -864,7 +892,6 @@ input[type='color'] {
   aside {
     max-width: 200px;
   }
-  .listing,
   .info {
     width: 180px;
   }
@@ -1209,8 +1236,7 @@ mark[data-private] {
   flex: 1;
   min-width: 0;
 }
-.pageStyleBar select,
-.splitPaneHead select {
+.pageStyleBar select {
   width: auto;
   flex: none;
 }
@@ -1237,26 +1263,40 @@ mark[data-private] {
 }
 .tabsBar {
   align-items: flex-end;
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: visible;
 }
 .tabChip {
   display: flex;
   flex: 0 1 152px;
   min-width: 0;
-  height: calc(100% - 6px);
+  height: 34px;
   align-items: center;
   padding-right: 5px;
-  border: 1px solid transparent;
-  border-bottom: 0;
-  border-radius: 8px 8px 0 0;
+  border-radius: 11px 11px 0 0;
   font-size: 13px;
   max-width: min(180px, 100%);
 }
 .tabChip.active {
+  position: relative;
+  z-index: 1;
   background: var(--paper);
-  border-color: var(--stroke);
   color: var(--txt);
+}
+.tabChip.active::before, .tabChip.active::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+}
+.tabChip.active::before {
+  right: 100%;
+  background: radial-gradient(circle at top left, transparent 7.5px, var(--paper) 8px);
+}
+.tabChip.active::after {
+  left: 100%;
+  background: radial-gradient(circle at top right, transparent 7.5px, var(--paper) 8px);
 }
 .tabChip:not(.active):hover {
   background: var(--hover);
@@ -1272,7 +1312,7 @@ mark[data-private] {
   height: 16px;
   border-left: 1px solid var(--stroke);
 }
-.tabPicker, .splitPicker {
+.tabPicker {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -1282,17 +1322,17 @@ mark[data-private] {
   font-size: 13px;
   color: var(--muted);
 }
-.tabPicker:hover, .splitPicker:hover {
+.tabPicker:hover {
   background: var(--hover);
 }
-.tabPicker:focus-within, .splitPicker:focus-within {
+.tabPicker:focus-within {
   outline: 2px solid var(--ink);
 }
-.tabPicker svg, .splitPicker svg {
+.tabPicker svg {
   width: 15px;
   height: 15px;
 }
-.tabPicker select, .splitPicker select {
+.tabPicker select {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -1317,7 +1357,10 @@ mark[data-private] {
 }
 .tabClose {
   flex: none;
-  padding: 2px 5px;
+  padding: 3px;
+  min-height: 20px;
+  width: 20px;
+  border-radius: 50%;
   color: var(--muted);
 }
 .tabClose svg {
@@ -1352,9 +1395,10 @@ mark[data-private] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--stroke);
+  gap: 2px;
+  height: 40px;
+  padding: 0 6px;
+  box-shadow: inset 0 -1px var(--stroke);
   background: var(--side);
 }
 .splitPaneBody {
@@ -1754,17 +1798,10 @@ article.fullWidth {
 }
 
 /* 筆記導覽與書寫區 */
-nav > .wide, footer .wide {
-  color: var(--txt);
-  min-height: 32px;
-}
-nav > .wide svg, footer .wide svg {
-  color: var(--muted);
-}
 .treeIcon {
   flex: none;
 }
-.work > header > button {
+.mainPaneHead > button, #paneTools:not([popover]) > button {
   flex: none;
 }
 .work > header button[aria-pressed="true"], .wide.active {
@@ -1845,18 +1882,10 @@ nav > .wide svg, footer .wide svg {
   }
 }
 @container workspace (max-width: 615px) {
-  .splitWorkspace {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: repeat(2, minmax(0, 1fr));
-  }
-  .splitPane {
-    border-left: none;
-    border-top: 1px solid var(--stroke);
-  }
   .work > header {
-    height: 44px;
+    height: 40px;
   }
-  .work > header > button {
+  .mainPaneHead > button, #paneTools:not([popover]) > button {
     padding-inline: 5px;
   }
   .crumbs {
@@ -2027,4 +2056,235 @@ nav > .wide svg, footer .wide svg {
 }
 .noteMenu button {
   padding-block: 5px;
+}
+
+/* 共用範本 */
+.overlay:has(.templateEditor) {
+  place-items: center;
+  padding: 0;
+}
+.dialog:has(.templateEditor) {
+  display: flex;
+  flex-direction: column;
+  width: min(800px, 94vw);
+  height: min(740px, 90vh);
+  max-height: 90vh;
+  overflow: hidden;
+}
+.templateEditor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.templateActions, .templateRow, .templateTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.templateRow {
+  border-top: 1px solid var(--stroke);
+  padding: 8px 0;
+}
+.templateActions {
+  padding-bottom: 12px;
+}
+.templateActions small {
+  margin-left: auto;
+}
+.editTemplate {
+  flex: 1 1 130px;
+  justify-content: start;
+  font-weight: 600;
+}
+.templateBody {
+  border-top: 1px solid var(--stroke);
+  overflow: auto;
+  padding: 22px 22px 32px 50px;
+}
+.dialog .templateBody input.templateName:not([type]) {
+  padding: 0;
+  background: none;
+  border: none;
+  font-size: 26px;
+  font-weight: 650;
+}
+.templateTitle {
+  margin: 12px 0 6px;
+}
+.templateTitle input {
+  flex: 1;
+}
+.templateBody .blocks {
+  min-height: 0;
+  margin-top: 24px;
+}
+.templateBody .float {
+  z-index: 10;
+}
+.templateBody .block input[type="file"] {
+  display: none;
+}
+
+/* 視窗操作區 */
+.brand, .work > header, .quickHeader, .listing > header {
+  -webkit-app-region: drag;
+}
+button, input, select, textarea, .tabChip, .tabPicker, .resizer, .overlay, .float {
+  -webkit-app-region: no-drag;
+}
+.app {
+  --controls-width: 120px;
+}
+.windowControls {
+  display: flex;
+  position: fixed;
+  top: 0;
+  right: 0;
+  width: var(--controls-width);
+  height: 40px;
+  z-index: 5;
+  color: var(--muted);
+}
+.windowControls button {
+  border-radius: 0;
+  padding: 0;
+  flex: 1;
+}
+.windowControls svg {
+  width: 14px;
+  height: 14px;
+}
+.windowControls button:last-child:hover {
+  color: white;
+  background: #c42b1c;
+}
+.app:not(:has(.info)) .work > header:not(.parallelHeader) {
+  padding-right: calc(var(--controls-width) + 10px);
+}
+.info {
+  padding-top: 40px;
+}
+.app:has(.info) .windowControls {
+  background: var(--paper);
+}
+.quickStandalone .quickHeader {
+  margin: -16px -16px 0;
+  padding: 0 calc(var(--controls-width) + 8px) 0 16px;
+  background: var(--paper);
+  height: 40px;
+  position: sticky;
+  top: -16px;
+  z-index: 1;
+}
+@media (max-width: 980px) {
+  .app { --controls-width: 102px; }
+}
+@media (max-width: 500px) {
+  .quickHeader small { display: none; }
+}
+.splitPaneHead .tabStrip > button {
+  flex: none;
+  padding: 3px;
+}
+.splitPaneHead > button {
+  font-size: 13px;
+  color: var(--muted);
+}
+.splitPane {
+  position: relative;
+}
+.splitWorkspace > [data-drop] {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+  background-color: var(--wash);
+}
+
+/* 左右分割共用相同欄寬，兩個分頁列都在編輯區上方 */
+.mainPaneHead, #paneTools:not([popover]) {
+  display: contents;
+}
+.work > header.parallelHeader {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 0;
+  gap: 0;
+}
+.parallelHeader .mainPaneHead, .parallelHeader .splitPaneHead {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  padding-inline: 6px;
+  height: 100%;
+}
+.parallelHeader .splitPaneHead {
+  border-left: 1px solid var(--stroke);
+  padding-right: calc(var(--controls-width) + 5px);
+}
+.parallelHeader .splitPaneHead > button {
+  flex: none;
+}
+.parallelHeader [data-drop] {
+  background: var(--wash);
+  box-shadow: inset 0 -2px var(--ink);
+}
+.toolsTrigger {
+  anchor-name: --tools;
+}
+#paneTools[popover] {
+  position-anchor: --tools;
+  inset: anchor(bottom) auto auto anchor(left);
+  margin: 0;
+  width: 192px;
+  max-height: calc(100vh - 52px);
+  overflow: auto;
+  padding: 6px;
+  border-radius: 10px;
+  box-shadow: 0 8px 30px var(--shade);
+  color: var(--txt);
+  background: var(--paper);
+  border: 1px solid var(--stroke);
+  -webkit-app-region: no-drag;
+}
+#paneTools:popover-open {
+  display: grid;
+  gap: 2px;
+}
+#paneTools[popover] > button {
+  justify-content: start;
+  font-size: 13px;
+  margin: 0;
+}
+#paneTools[popover] span, #paneTools[popover] .status {
+  display: inline-flex;
+  font-size: 12px;
+  gap: 5px;
+}
+.app:has(.parallelHeader) .info {
+  position: fixed;
+  right: 0;
+  top: 40px;
+  bottom: 0;
+  background: var(--paper);
+  padding-top: 0;
+  z-index: 4;
+  box-shadow: -8px 8px 24px var(--shade);
+}
+@container workspace (max-width: 720px) {
+  .parallelHeader .splitPaneHead > button, .parallelHeader .mainPaneHead > button {
+    padding-inline: 4px;
+  }
+  .parallelHeader .tabStrip { margin-inline: 1px; }
+  .parallelHeader .tabLabel { padding-inline: 7px 2px; }
+}
+@media (max-width: 730px) {
+  .app:has(.parallelHeader) aside {
+    position: absolute;
+    top: 40px;
+    bottom: 0;
+    z-index: 4;
+    box-shadow: 8px 8px 24px var(--shade);
+  }
 }

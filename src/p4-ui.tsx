@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from 'react'
+import { Editor } from './editor'
+import { useLayoutEffect, useState, useEffect, useRef } from 'react'
 import {
-  Zap,
+  ChevronLeft, Pencil, Zap,
   Mic,
   Square,
   Paperclip,
@@ -14,7 +15,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import {
-  label,
+  entry, label,
   types,
   type CompoundSearchFilter,
   type Entry,
@@ -63,6 +64,19 @@ export function QuickNotePane({
   const chunksRef = useRef<Blob[]>([])
   const filePicker = useRef<HTMLInputElement>(null)
   const saveTimer = useRef(0)
+  const unsaved = useRef<QuickNoteDraft | null>(null)
+  useEffect(() => {
+    if (!standalone) return
+    home.onClosing(async () => {
+      clearTimeout(saveTimer.current)
+      try {
+        if (unsaved.current) await home.quickDraftSave(unsaved.current)
+        home.close()
+      } catch {
+        setStatusMsg('草稿儲存失敗，請重試後再關閉。')
+      }
+    })
+  }, [standalone])
 
   const live = items.filter((x) => !x.deletedAt)
   const folders = live.filter((x) => x.folder)
@@ -82,9 +96,12 @@ export function QuickNotePane({
     setStatusMsg('')
     setDraft((prev) => {
       const next = { ...prev, ...patch, updatedAt: Date.now() }
+      unsaved.current = next
       clearTimeout(saveTimer.current)
       saveTimer.current = window.setTimeout(() => {
-        void home.quickDraftSave(next).catch(() => {})
+        void home.quickDraftSave(next).then(() => {
+          if (unsaved.current === next) unsaved.current = null
+        }).catch(() => setStatusMsg('草稿儲存失敗'))
       }, 150)
       return next
     })
@@ -156,6 +173,7 @@ export function QuickNotePane({
     clearTimeout(saveTimer.current)
     try {
       const res = await home.quickCommit(draft)
+      unsaved.current = null
       setDraft(EMPTY_DRAFT)
       onCommitted?.(res.library, res.entry.id)
       if (standalone) window.close()
@@ -344,6 +362,7 @@ export function QuickNotePane({
           onClick={async () => {
             clearTimeout(saveTimer.current)
             await home.quickDraftClear()
+            unsaved.current = null
             setDraft(EMPTY_DRAFT)
             setStatusMsg('')
           }}
@@ -658,113 +677,248 @@ export function CompoundSearchBox({
   )
 }
 
+type TemplateDraft = { original?: TemplateItem; note: Entry; name: string; title: string }
+
+function templateDraft(source?: Entry | TemplateItem): TemplateDraft {
+  const note = entry()
+  if (!source) return { note, name: '', title: '' }
+  note.blocks = structuredClone(source.blocks)
+  note.tags = [...(source.tags || [])]
+  note.typedProperties = structuredClone(source.typedProperties)
+  if ('scope' in source)
+    return { original: source, note, name: source.name, title: source.titleTemplate || '' }
+  return { note, name: source.title, title: source.title }
+}
+
 export function TemplatesDialog({
   currentNote,
   templates,
+  items,
+  start,
+  privacyMode,
+  guard,
+  flush,
   onRefresh,
   onLibraryChange,
   onClose,
 }: {
   currentNote?: Entry
   templates: TemplateItem[]
+  items: Entry[]
+  start: 'list' | 'blank' | 'copy'
+  privacyMode: boolean
+  guard: { current: (() => boolean) | null }
+  flush: () => Promise<void>
   onRefresh: () => Promise<void>
   onLibraryChange: (lib: Library, openNoteId?: string) => void
   onClose: () => void
 }) {
   const home = window.home
-  const [name, setName] = useState('')
-  const [titleTpl, setTitleTpl] = useState('{{date}} 會議紀錄')
+  const canCopy = currentNote && !(privacyMode && currentNote.private)
+  const [draft, setDraft] = useState<TemplateDraft | null>(() =>
+    start === 'blank'
+      ? templateDraft()
+      : start === 'copy' && canCopy
+        ? templateDraft(currentNote)
+        : null,
+  )
+  const [dirty, setDirty] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [pending, setPending] = useState(0)
+  const [error, setError] = useState('')
+  const blocked = saving || pending > 0
+  useLayoutEffect(() => {
+    guard.current = () => !blocked && (!dirty || window.confirm('捨棄未儲存的範本變更？'))
+    return () => {
+      guard.current = null
+    }
+  }, [guard, dirty, blocked])
 
-  return (
-    <div className="adminPane">
-      {currentNote && (
-        <div className="agentForm">
-          <h3>從目前筆記建立範本</h3>
-          <small>套用時自動展開 {'{{date}}'}、{'{{time}}'} 與 {'{{datetime}}'}，不強制套用。</small>
-          <div className="row">
-            <input
-              placeholder="範本名稱"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-            <input
-              placeholder="標題範本（例如 {{date}} 紀錄）"
-              value={titleTpl}
-              onChange={(e) => setTitleTpl(e.target.value)}
-            />
-            <button
-              className="primary"
-              disabled={!name.trim()}
-              onClick={async () => {
-                await home.templatesCreate({
-                  name: name.trim(),
-                  scope: 'note',
-                  noteId: currentNote.id,
-                  titleTemplate: titleTpl.trim() || undefined,
-                })
-                setName('')
-                await onRefresh()
-              }}
-            >
-              <Plus />
-              存為範本
-            </button>
+  function edit(next: TemplateDraft | null) {
+    setDraft(next)
+    setDirty(false)
+    setError('')
+  }
+  function changeDraft(patch: Partial<TemplateDraft>) {
+    setDraft((prev) => prev && { ...prev, ...patch })
+    setDirty(true)
+    setError('')
+  }
+  async function run(action: () => Promise<void>) {
+    if (blocked) return
+    setSaving(true)
+    setError('')
+    try {
+      await flush()
+      await action()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '操作失敗，請再試一次。')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (draft) {
+    const { original, note, name, title } = draft
+    const save = () =>
+      run(async () => {
+        const data = { name: name.trim(), titleTemplate: title.trim(), blocks: note.blocks }
+        if (original)
+          await home.templatesUpdate(original.id, { ...data, updatedAt: original.updatedAt })
+        else
+          await home.templatesCreate({
+            ...data,
+            scope: 'note',
+            tags: note.tags,
+            typedProperties: note.typedProperties,
+          })
+        await onRefresh()
+        edit(null)
+      })
+    return (
+      <div className="templateEditor">
+        <div className="templateActions">
+          <button
+            disabled={blocked}
+            onClick={() => {
+              if (guard.current?.()) edit(null)
+            }}
+          >
+            <ChevronLeft />
+            所有範本
+          </button>
+          <small>
+            {pending ? '處理附件中' : dirty ? '尚未儲存' : original ? '編輯範本' : '新增範本'}
+          </small>
+          <button
+            className="primary saveTemplate"
+            disabled={!name.trim() || blocked}
+            onClick={save}
+          >
+            <Check />
+            {saving ? '儲存中' : '儲存範本'}
+          </button>
+        </div>
+        {error && (
+          <div className="dangerText" role="alert">
+            {error}
           </div>
+        )}
+        <div className="templateBody" inert={saving}>
+          <input
+            autoFocus
+            className="templateName"
+            aria-label="範本名稱"
+            placeholder="範本名稱"
+            value={name}
+            onChange={(e) => changeDraft({ name: e.target.value })}
+          />
+          <label className="templateTitle">
+            筆記標題
+            <input
+              aria-label="套用後的筆記標題"
+              placeholder="留空時沿用範本名稱"
+              value={title}
+              onChange={(e) => changeDraft({ title: e.target.value })}
+            />
+          </label>
+          <small>
+            標題與內容可使用 {'{{date}}'}、{'{{time}}'}、{'{{datetime}}'}
+          </small>
+          <Editor
+            note={note}
+            items={items}
+            hide={false}
+            privacyMode={privacyMode}
+            update={(_, blocks) => changeDraft({ note: { ...note, blocks } })}
+            go={(id) => {
+              void home.openNoteWindow(id)
+            }}
+            busy={(job) => {
+              setPending((n) => n + 1)
+              void job
+                .catch(() => setError('無法處理附件，請再試一次。'))
+                .finally(() => setPending((n) => n - 1))
+            }}
+          />
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div className="templateList">
+      <div className="templateActions">
+        <button className="primary" disabled={blocked} onClick={() => edit(templateDraft())}>
+          <Plus />
+          新增範本
+        </button>
+        {canCopy && (
+          <button disabled={blocked} onClick={() => edit(templateDraft(currentNote))}>
+            從目前筆記建立
+          </button>
+        )}
+      </div>
+      {error && (
+        <div className="dangerText" role="alert">
+          {error}
         </div>
       )}
-
-      <h3>共用範本 ({templates.length})</h3>
-      <div className="cardList">
-        {!templates.length && <small>尚未建立範本</small>}
-        {templates.map((t) => (
-          <div className="itemCard" key={t.id}>
-            <div>
-              <strong>{t.name}</strong>
-              <small>
-                {t.blocks.length} 個區塊{t.titleTemplate ? ` · 標題: ${t.titleTemplate}` : ''}
-              </small>
-            </div>
-            <div className="row">
-              <button
-                className="primary"
-                onClick={async () => {
-                  const res = await home.templatesApply(t.id, {
-                    parent: currentNote?.parent || '',
-                  })
-                  onLibraryChange(res.library, res.entry.id)
+      {!templates.length && <p className="muted">尚未建立範本</p>}
+      {templates.map((t) => (
+        <div className="templateRow" key={t.id}>
+          <button
+            className="editTemplate"
+            disabled={blocked}
+            onClick={() => edit(templateDraft(t))}
+            title={'編輯範本 ' + t.name}
+          >
+            <Pencil />
+            <span>{t.name}</span>
+          </button>
+          <button
+            disabled={blocked}
+            onClick={() =>
+              run(async () => {
+                const res = await home.templatesApply(t.id, { parent: currentNote?.parent || '' })
+                onLibraryChange(res.library, res.entry.id)
+                onClose()
+              })
+            }
+          >
+            <FilePlus2 />
+            建立新筆記
+          </button>
+          {currentNote && (
+            <button
+              disabled={blocked}
+              onClick={() =>
+                run(async () => {
+                  const res = await home.templatesApply(t.id, { targetNoteId: currentNote.id })
+                  onLibraryChange(res.library, currentNote.id)
                   onClose()
-                }}
-              >
-                <FilePlus2 />
-                建立新筆記
-              </button>
-              {currentNote && (
-                <button
-                  onClick={async () => {
-                    const res = await home.templatesApply(t.id, {
-                      targetNoteId: currentNote.id,
-                    })
-                    onLibraryChange(res.library, currentNote.id)
-                    onClose()
-                  }}
-                >
-                  <Layers />
-                  插入本篇
-                </button>
-              )}
-              <button
-                className="danger"
-                onClick={async () => {
+                })
+              }
+            >
+              <Layers />
+              插入本篇
+            </button>
+          )}
+          <button
+            className="danger"
+            title={'刪除範本 ' + t.name}
+            disabled={blocked}
+            onClick={() => {
+              if (window.confirm('刪除範本「' + t.name + '」？'))
+                void run(async () => {
                   await home.templatesDelete(t.id)
                   await onRefresh()
-                }}
-              >
-                <Trash2 />
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
+                })
+            }}
+          >
+            <Trash2 />
+          </button>
+        </div>
+      ))}
     </div>
   )
 }

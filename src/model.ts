@@ -166,6 +166,7 @@ export type Prefs = {
   fixedToolbar?: boolean
   openTabs?: string[]
   splitNoteId?: string
+  splitTabs?: string[]
   fontFamily?: 'sans' | 'serif' | 'mono'
   fontSize?: 'sm' | 'md' | 'lg'
 }
@@ -184,6 +185,8 @@ export type TemplateItem = {
   createdAt: number
   updatedAt: number
 }
+
+export type TemplateEdit = Pick<TemplateItem, 'name' | 'titleTemplate' | 'blocks' | 'updatedAt'>
 
 export type CompoundSearchFilter = {
   folderId?: string
@@ -982,6 +985,8 @@ export type Bridge = {
   open: (url: string) => Promise<void>
   folder: () => Promise<void>
   onClosing: (callback: () => void) => void
+  windowAction: (action: 'state' | 'minimize' | 'toggle' | 'close') => Promise<boolean>
+  onMaximized: (callback: (maximized: boolean) => void) => () => void
   close: () => void
   // Phase 2 IPC
   revisions: (noteId: string) => Promise<RevisionRecord[]>
@@ -1060,7 +1065,9 @@ export type Bridge = {
     titleTemplate?: string
     tags?: string[]
     blocks?: Block[]
+    typedProperties?: TemplateItem['typedProperties']
   }) => Promise<TemplateItem>
+  templatesUpdate: (id: string, input: TemplateEdit) => Promise<TemplateItem>
   templatesDelete: (id: string) => Promise<void>
   templatesApply: (
     id: string,

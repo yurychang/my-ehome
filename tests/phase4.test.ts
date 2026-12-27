@@ -406,6 +406,15 @@ test('P4 所有新增內容類型（音訊/影片/PDF/進階圖片/日期/地點
     assert.deepEqual(coreB.store.readAssetBytes(audioAsset.hash), WAV_BYTES)
     assert.deepEqual(coreB.store.readAssetBytes(pdfAsset.hash), PDF_BYTES)
     assert.equal(coreB.userTemplatesList().length, 1, '範本應跨裝置同步')
+    const updated = coreA.userTemplatesUpdate(tpl.id, {
+      ...tpl, name: '修改後的範本', blocks: [block('p', '新的範本內容')],
+    })
+    assert.equal(updated.createdAt, tpl.createdAt)
+    assert.throws(() => coreA.userTemplatesUpdate(tpl.id, tpl), /範本已/)
+    assert.notEqual(coreA.userLoad().items.find(x => x.id === applied.entry.id)?.blocks[0].text, '新的範本內容')
+    await coreA.userSyncRun()
+    await coreB.userSyncRun()
+    assert.equal(coreB.userTemplatesList()[0].blocks[0].text, '新的範本內容')
     assert.equal(coreB.userSavedSearchesList().length, 1, '已儲存搜尋應跨裝置同步')
 
     // 3. Exchange (Markdown / JSON / ZIP) roundtrip + Agent ZIP strips private video!

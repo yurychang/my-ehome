@@ -1173,6 +1173,7 @@ export class SyncEngine {
           delete nextRemoteNotes[delId]
         }
 
+        const remoteTemplateTimes = new Map(remoteManifest?.templates?.map(t => [t.id, t.updatedAt]))
         const shouldWriteManifest =
           !remoteManifest ||
           pushedIds.size > 0 ||
@@ -1180,6 +1181,7 @@ export class SyncEngine {
           Object.keys(mergedTombstones).length !== Object.keys(remoteManifest.tombstones || {}).length ||
           Object.keys(remoteAssetsMeta).length !== Object.keys(remoteManifest.assetsMeta || {}).length ||
           this.store.templates.length !== (remoteManifest.templates?.length || 0) ||
+          this.store.templates.some(t => remoteTemplateTimes.get(t.id) !== t.updatedAt) ||
           this.store.savedSearches.length !== (remoteManifest.savedSearches?.length || 0)
 
         let finalEtag = remoteEtag

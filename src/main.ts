@@ -114,10 +114,43 @@ if (!app.requestSingleInstanceLock()) {
         }
       }
 
-      let closeAllowed = false
-      let loaded = false
+      const flushOnClose = new WeakSet<BrowserWindow>()
+      function setupWindow(target: BrowserWindow) {
+        target.removeMenu()
+        target.on('maximize', () => target.webContents.send('window-maximized', true))
+        target.on('unmaximize', () => target.webContents.send('window-maximized', false))
+        target.on('close', (event) => {
+          if (flushOnClose.has(target) && !target.webContents.isCrashed()) {
+            event.preventDefault()
+            target.webContents.send('flush')
+          }
+        })
+      }
+      ipcMain.on('flush-ready', ({ sender }) => {
+        const target = BrowserWindow.fromWebContents(sender)
+        if (target) flushOnClose.add(target)
+      })
+      ipcMain.on('ready-to-close', ({ sender }) => {
+        const target = BrowserWindow.fromWebContents(sender)
+        if (target && flushOnClose.delete(target)) target.close()
+      })
+      ipcMain.handle('window-action', ({ sender }, action: string) => {
+        const target = BrowserWindow.fromWebContents(sender)
+        if (!target) return false
+        if (action === 'close') {
+          target.close()
+          return false
+        }
+        if (action === 'minimize') target.minimize()
+        if (action === 'toggle') {
+          if (target.isMaximized()) target.unmaximize()
+          else target.maximize()
+        }
+        return target.isMaximized()
+      })
 
       const win = new BrowserWindow({
+        frame: false,
         show: !process.env.EHOME_TEST_DIR,
         width: 1290,
         height: 850,
@@ -133,7 +166,7 @@ if (!app.requestSingleInstanceLock()) {
           sandbox: true,
         },
       })
-      win.removeMenu()
+      setupWindow(win)
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       win.webContents.on('will-navigate', (e) => e.preventDefault())
       win.webContents.on('before-input-event', (e, k) => {
@@ -151,11 +184,7 @@ if (!app.requestSingleInstanceLock()) {
       })
 
       // Core Phase 1 IPC via Core Daemon
-      ipcMain.handle('load', async () => {
-        const data = await internalCall<Library>('GET', '/library')
-        loaded = true
-        return data
-      })
+      ipcMain.handle('load', () => internalCall<Library>('GET', '/library'))
       ipcMain.handle('save', (_, lib: Library) => internalCall('PUT', '/library', lib))
       ipcMain.handle('search', (_, q: string) => internalCall('POST', '/search', { query: q }))
       ipcMain.handle('add', (_, name: string, data: Uint8Array) =>
@@ -325,6 +354,9 @@ if (!app.requestSingleInstanceLock()) {
       ipcMain.handle('templates-create', (_, input: Record<string, unknown>) =>
         internalCall('POST', '/templates', input),
       )
+      ipcMain.handle('templates-update', (_, id: string, input: Record<string, unknown>) =>
+        internalCall('PUT', `/templates/${encodeURIComponent(id)}`, input),
+      )
       ipcMain.handle('templates-delete', (_, id: string) =>
         internalCall('DELETE', `/templates/${encodeURIComponent(id)}`),
       )
@@ -354,6 +386,7 @@ if (!app.requestSingleInstanceLock()) {
 
       function createStandaloneNoteWindow(noteId: string) {
         const sub = new BrowserWindow({
+          frame: false,
           show: !process.env.EHOME_TEST_DIR,
           width: 980,
           height: 760,
@@ -369,7 +402,7 @@ if (!app.requestSingleInstanceLock()) {
             sandbox: true,
           },
         })
-        sub.removeMenu()
+        setupWindow(sub)
         sub.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
         sub.webContents.on('will-navigate', (e) => e.preventDefault())
         childWindows.add(sub)
@@ -385,6 +418,7 @@ if (!app.requestSingleInstanceLock()) {
           return
         }
         quickWin = new BrowserWindow({
+          frame: false,
           show: !process.env.EHOME_TEST_DIR,
           width: 560,
           height: 480,
@@ -401,7 +435,7 @@ if (!app.requestSingleInstanceLock()) {
             sandbox: true,
           },
         })
-        quickWin.removeMenu()
+        setupWindow(quickWin)
         quickWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
         quickWin.webContents.on('will-navigate', (e) => e.preventDefault())
         quickWin.on('closed', () => {
@@ -467,21 +501,12 @@ if (!app.requestSingleInstanceLock()) {
         } catch {}
       })
 
-      win.on('close', (e) => {
-        if (!closeAllowed && loaded && !win.webContents.isCrashed()) {
-          e.preventDefault()
-          win.webContents.send('flush')
-        }
-      })
-      ipcMain.on('ready-to-close', () => {
-        closeAllowed = true
-        win.close()
-      })
       app.on('second-instance', () => {
+        if (win.isDestroyed()) return
         win.restore()
         win.focus()
       })
-      win.on('closed', async () => {
+      app.on('window-all-closed', async () => {
         // Keep core daemon running after window closes per ADR 0003 & A11,
         // except during isolated automated test runs unless EHOME_KEEP_DAEMON=1.
         if (process.env.EHOME_TEST_DIR && process.env.EHOME_KEEP_DAEMON !== '1') {

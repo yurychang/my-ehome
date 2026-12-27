@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import { useState, useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
 import {
-  Search,
+  Minus, Square, Search,
   Star,
   Folder,
   FolderPlus,
@@ -12,8 +12,10 @@ import {
   Settings,
   Trash2,
   ChevronRight,
+  ChevronLeft,
   ChevronDown,
   Tag,
+  Hash,
   Pin,
   Copy,
   PanelLeft,
@@ -138,6 +140,142 @@ function themeColor(hex: string, dark: boolean) {
   return 'rgb(' + rgb.map(Math.round).join(',') + ')'
 }
 
+function NoteTabs({
+  openTabs,
+  activeId,
+  go,
+  onClose,
+  get,
+  path,
+  noteDrag,
+  privacyMode,
+  secondary = false,
+}: {
+  openTabs: string[]
+  activeId: string
+  go: (id: string) => void
+  onClose: (ids: string[], active: string) => void
+  get: (id: string) => Entry | undefined
+  path: (note: Entry) => Entry[]
+  noteDrag: (note: Entry) => React.HTMLAttributes<HTMLButtonElement>
+  privacyMode: boolean
+  secondary?: boolean
+}) {
+  const tabStrip = useRef<HTMLDivElement>(null)
+  const [tabWidth, setTabWidth] = useState(0)
+
+  useEffect(() => {
+    const strip = tabStrip.current
+    if (!strip) return
+    const observer = new ResizeObserver(() => setTabWidth(strip.clientWidth))
+    observer.observe(strip)
+    setTabWidth(strip.clientWidth)
+    return () => observer.disconnect()
+  }, [])
+  // 只顯示完整分頁，標題變長時不改變其他分頁的位置。
+  const tabsOverflow = openTabs.length * 104 > tabWidth
+  const reserved = secondary ? 44 : 25
+  const capacity = Math.max(1, Math.floor((tabWidth - (tabsOverflow ? reserved : 0)) / 104))
+  const firstTab = Math.max(
+    0,
+    Math.min(
+      openTabs.length - capacity,
+      Math.floor(openTabs.indexOf(activeId) / capacity) * capacity,
+    ),
+  )
+  const visibleTabs = openTabs.slice(firstTab, firstTab + capacity)
+
+  return (
+    <div className="tabStrip" ref={tabStrip}>
+      <div className="tabsBar" role="tablist" aria-label={secondary ? '分割區分頁' : '開啟的分頁'}>
+        {visibleTabs.map((tid) => {
+          const tabNote = get(tid)
+          if (!tabNote) return null
+          return (
+            <div
+              key={tid}
+              className={'tabChip' + (tid === activeId ? ' active' : '')}
+              role="tab"
+              aria-selected={tid === activeId}
+            >
+              <button
+                {...noteDrag(tabNote)}
+                className="tabLabel"
+                title={path(tabNote)
+                  .map((x) => label(x, privacyMode))
+                  .join(' / ')}
+                onClick={() => go(tid)}
+              >
+                {tabNote.pageMeta?.icon && !(privacyMode && tabNote.private)
+                  ? `${tabNote.pageMeta.icon} `
+                  : ''}
+                {label(tabNote, privacyMode)}
+              </button>
+              {openTabs.length > 1 && (
+                <button
+                  className="tabClose"
+                  title="關閉分頁"
+                  aria-label={'關閉分頁 ' + label(tabNote, privacyMode)}
+                  onClick={() => {
+                    const nextTabs = openTabs.filter((x) => x !== tid)
+                    const nextCurrent =
+                      tid === activeId
+                        ? nextTabs[Math.min(openTabs.indexOf(tid), nextTabs.length - 1)] || ''
+                        : activeId
+                    onClose(nextTabs, nextCurrent)
+                  }}
+                >
+                  <X />
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      {tabsOverflow && secondary && (
+        <>
+          <button title="上一個分割分頁" onClick={() => go(openTabs[(openTabs.indexOf(activeId) + openTabs.length - 1) % openTabs.length])}>
+            <ChevronLeft />
+          </button>
+          <button title="下一個分割分頁" onClick={() => go(openTabs[(openTabs.indexOf(activeId) + 1) % openTabs.length])}>
+            <ChevronRight />
+          </button>
+        </>
+      )}
+      {tabsOverflow && !secondary && (
+        <label className="tabPicker" title="切換分頁">
+          <ChevronDown />
+          <select aria-label="切換分頁" value={activeId} onChange={(e) => go(e.target.value)}>
+            {openTabs.map((tid) => (
+              <option key={tid} value={tid}>
+                {label(get(tid)!, privacyMode)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+    </div>
+  )
+}
+
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false)
+  useEffect(() => {
+    void home.windowAction('state').then(setMaximized)
+    return home.onMaximized(setMaximized)
+  }, [])
+  return (
+    <div className="windowControls">
+      <button title="最小化" onClick={() => void home.windowAction('minimize')}><Minus /></button>
+      <button title={maximized ? '還原視窗' : '最大化'} onClick={() => void home.windowAction('toggle')}>
+        {maximized ? <Copy /> : <Square />}
+      </button>
+      <button title="關閉視窗" onClick={() => void home.windowAction('close')}><X /></button>
+    </div>
+  )
+}
+
 function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId?: string }) {
   const [lib, setLib] = useState(initial),
     latest = useRef(initial)
@@ -152,7 +290,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   const [query, querySet] = useState(''),
     [hits, results] = useState<Hit[]>([]),
     [input, type] = useState('')
-  const [menu, menuSet] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [menu, menuSet] = useState<{ id: string; x: number; y: number; create?: boolean } | null>(null)
   const [subject, subjectSet] = useState(''),
     [over, overSet] = useState('')
   const [systemDark, setSystemDark] = useState(matchMedia('(prefers-color-scheme:dark)').matches)
@@ -181,11 +319,17 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   // Phase 4 state
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([])
   const [templates, setTemplates] = useState<TemplateItem[]>([])
+  const [templateStart, setTemplateStart] = useState<'list' | 'blank' | 'copy'>('list')
+  const templateGuard = useRef<(() => boolean) | null>(null)
   const [backlinks, setBacklinks] = useState<BacklinkItem[]>([])
   const [mergeFromTag, setMergeFromTag] = useState('')
   const [mergeToTag, setMergeToTag] = useState('')
   const [standaloneCurrent, setStandaloneCurrent] = useState(standaloneNoteId || '')
 
+  const draggedNote = useRef('')
+  const editorFocus = useRef<HTMLElement | null>(null)
+  const [dropPane, setDropPane] = useState<'main' | 'split' | ''>('')
+  const splitSearch = useRef(false)
   const drag = useRef(''),
     timer = useRef(0),
     writing = useRef<Promise<void> | null>(null),
@@ -207,22 +351,9 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     ctx = get(menu?.id || '')
   const openTabs = (p.openTabs || []).filter((id) => Boolean(get(id)))
   if (n && !openTabs.includes(n.id)) openTabs.push(n.id)
-  const tabStrip = useRef<HTMLDivElement>(null)
-  const [tabWidth, setTabWidth] = useState(0)
-  const showTabs = !standaloneNoteId && openTabs.length > 1
-  useEffect(() => {
-    const strip = tabStrip.current
-    if (!strip) return
-    const observer = new ResizeObserver(() => setTabWidth(strip.clientWidth))
-    observer.observe(strip)
-    setTabWidth(strip.clientWidth)
-    return () => observer.disconnect()
-  }, [showTabs])
-  // 只顯示完整分頁，標題變長時不改變其他分頁的位置。
-  const tabsOverflow = openTabs.length * 104 > tabWidth
-  const capacity = Math.max(1, Math.floor((tabWidth - (tabsOverflow ? 25 : 0)) / 104))
-  const firstTab = Math.max(0, Math.min(openTabs.length - capacity, Math.floor(openTabs.indexOf(activeId) / capacity) * capacity))
-  const visibleTabs = openTabs.slice(firstTab, firstTab + capacity)
+  const splitTabs = (p.splitTabs || []).filter(id => Boolean(get(id)))
+  if (splitNote && !splitTabs.includes(splitNote.id)) splitTabs.push(splitNote.id)
+  const showTabs = !!splitNote || (!standaloneNoteId && openTabs.length > 1)
   const dark = p.mode === 'system' ? systemDark : p.mode === 'dark'
   const tags = [...new Set(live.flatMap((x) => x.tags))].sort()
   const children = (id: string) => sorted(activeLive.filter((x) => x.parent === id))
@@ -240,7 +371,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   }
 
   const folder = get(panel)
-  const selectedTreeId = !panel || panel === '資訊' ? activeId : folder?.id
+  const showingList = !!panel && panel !== '資訊'
+  function showList(id: string) {
+    side(true)
+    show(id)
+  }
   const listing =
     panel === '最近開啟'
       ? p.recent.map(get).filter((x): x is Entry => !!x)
@@ -309,6 +444,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   }
 
   function close() {
+    splitSearch.current = false
     modal('')
     menuSet(null)
     type('')
@@ -374,7 +510,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     const a = all.find((x) => x.id === id && !x.deletedAt)
     if (!a) return
     if (a.folder) {
-      show(id)
+      side(true)
+      show('')
+      const parents = new Set(['筆記', ...path(a).map(node => node.id)])
+      prefs({ collapsed: latest.current.prefs.collapsed.filter(k => !parents.has(k)) })
+      requestAnimationFrame(() => document.getElementById('tree-' + id)?.scrollIntoView({ block: 'nearest' }))
       return
     }
     const pr = latest.current.prefs
@@ -395,7 +535,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         current: id,
         openTabs: nextTabs,
         recent: [...new Set([id, pr.current, ...pr.recent].filter(Boolean))].slice(0, 25),
-        collapsed: pr.collapsed.filter((k) => !path(a).some((x) => x.id === k && k !== id)),
+        collapsed: pr.collapsed.filter((k) => k !== '筆記' && !path(a).some((x) => x.id === k && k !== id)),
         hideDone: bid ? false : pr.hideDone,
       },
     })
@@ -422,10 +562,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     if (isFolder) {
       commit({
         items: nextItems,
-        prefs: { ...l.prefs, collapsed: l.prefs.collapsed.filter((k) => k !== parent) },
+        prefs: { ...l.prefs, collapsed: l.prefs.collapsed.filter((k) => k !== parent && k !== '筆記') },
       })
-      show(x.id)
+      show('')
       close()
+      requestAnimationFrame(() => document.getElementById('tree-' + x.id)?.scrollIntoView({ block: 'nearest' }))
     } else {
       go(x.id, '', nextItems)
       show('')
@@ -436,11 +577,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     }
   }
 
-  function move(x: Entry, parent: string, before?: Entry) {
+  function move(x: Entry, parent: string, before?: Entry, after = false) {
     if (!canMove(items, x, parent)) return
     let next = change(items, x.id, { parent, pinned: before?.pinned ?? x.pinned })
     let siblings = sorted(next.filter((v) => v.parent === parent && v.id !== x.id && !v.deletedAt))
-    const index = before ? siblings.findIndex((v) => v.id === before.id) : siblings.length
+    const index = before ? siblings.findIndex((v) => v.id === before.id) + Number(after) : siblings.length
     siblings.splice(
       index,
       0,
@@ -479,7 +620,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     const all = restore(items, x.id)
     if (x.folder) {
       commit({ items: all, prefs: p })
-      show(x.id)
+      show('')
     } else go(x.id, '', all)
   }
 
@@ -497,6 +638,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     const scheme = matchMedia('(prefers-color-scheme:dark)')
     scheme.onchange = () => setSystemDark(scheme.matches)
     home.onClosing(async () => {
+      if (templateGuard.current && !templateGuard.current()) return
       await Promise.allSettled(jobs.current)
       try {
         await flush()
@@ -508,6 +650,14 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     void refreshAdminData()
     const key = (e: KeyboardEvent) => {
       if (e.isComposing) return
+      if (templateGuard.current) {
+        if (e.key === 'Escape' && !document.querySelector('.dialog .float') && templateGuard.current()) close()
+        if (e.ctrlKey && ['n', 's', 'k'].includes(e.key.toLowerCase())) {
+          e.preventDefault()
+          if (e.key.toLowerCase() === 's') document.querySelector<HTMLButtonElement>('.saveTemplate')?.click()
+        }
+        return
+      }
       if (e.key === 'Escape') {
         close()
         return
@@ -582,58 +732,136 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     }
   }, [panel, n?.id, n?.revision])
 
-  function tree(x: Entry, depth = 0): ReactNode {
+  function noteDrag(x: Entry) {
+    return {
+      draggable: !x.folder,
+      onDragStart(e: React.DragEvent) {
+        if (x.folder) return
+        draggedNote.current = x.id
+        e.dataTransfer.setData('application/x-ehome-note', x.id)
+      },
+      onDragEnd() {
+        draggedNote.current = ''
+        setDropPane('')
+      },
+    }
+  }
+
+  function openSplit(id: string) {
+    if (!get(id) || get(id)?.folder) return
+    prefs({ splitNoteId: id, splitTabs: splitTabs.includes(id) ? splitTabs : [...splitTabs, id].slice(-8) })
+  }
+
+  function paneTarget(pane: 'main' | 'split') {
+    if (!splitNote) return {}
+    return {
+      'data-drop': dropPane === pane || undefined,
+      onDragOverCapture(e: React.DragEvent) {
+        if (!draggedNote.current) return
+        e.preventDefault()
+        e.stopPropagation()
+        e.dataTransfer.dropEffect = 'copy'
+        setDropPane(pane)
+      },
+      onDragLeaveCapture(e: React.DragEvent) {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropPane('')
+      },
+      onDropCapture(e: React.DragEvent) {
+        const note = get(draggedNote.current)
+        if (!note || note.folder) return
+        e.preventDefault()
+        e.stopPropagation()
+        drag.current = ''
+        draggedNote.current = ''
+        overSet('')
+        setDropPane('')
+        if (pane === 'split') openSplit(note.id)
+        else if (note.id !== activeId) go(note.id)
+      },
+    }
+  }
+
+  function createMenu(e: React.MouseEvent<HTMLButtonElement>, id = '') {
+    const rect = e.currentTarget.getBoundingClientRect()
+    menuSet({ id, create: true, x: rect.left, y: Math.min(rect.bottom, innerHeight - 96) })
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.createMenu button')?.focus())
+  }
+
+  function treeDrop(e: React.DragEvent, x: Entry) {
+    const moving = get(drag.current)
+    if (!moving || moving.id === x.id) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    const offset = e.clientY - rect.top
+    const zone = offset < 8 ? 'before' : offset > rect.height - 8 ? 'after' : 'inside'
+    const parent = zone === 'inside' ? x.id : x.parent
+    if (!canMove(items, moving, parent)) return
+    return { moving, zone, parent }
+  }
+
+  function tree(x: Entry): ReactNode {
     const kids = children(x.id),
       expanded = !p.collapsed.includes(x.id),
-      active = selectedTreeId === x.id
+      active = !x.folder && activeId === x.id,
+      drop = over.startsWith(x.id + ':') ? over.slice(x.id.length + 1) : ''
     return (
       <div key={x.id} className="branch">
         <div
           draggable
-          className={'node ' + (active ? 'active ' : '') + (over === x.id ? 'drop' : '')}
+          id={'tree-' + x.id}
+          onMouseDownCapture={() => {
+            const focused = document.activeElement
+            editorFocus.current = focused instanceof HTMLElement && focused.closest('main, .splitPaneBody') ? focused : null
+          }}
+          className={'node ' + (active ? 'active ' : '') + (drop ? 'drop-' + drop : '')}
           onContextMenu={(e) => {
             e.preventDefault()
             context(x.id, e.clientX, e.clientY)
           }}
           onDragStart={(e) => {
+            noteDrag(x).onDragStart(e)
             drag.current = x.id
-            e.dataTransfer.setData('text/plain', x.id)
+            e.dataTransfer.setData('application/x-ehome-tree', x.id)
           }}
           onDragOver={(e) => {
-            if (drag.current) {
-              e.preventDefault()
-              overSet(x.id)
-            }
+            const target = treeDrop(e, x)
+            if (target) e.preventDefault()
+            overSet(target ? x.id + ':' + target.zone : '')
           }}
+          onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) overSet('') }}
           onDragEnd={() => {
+            noteDrag(x).onDragEnd()
             drag.current = ''
             overSet('')
           }}
           onDrop={(e) => {
             e.preventDefault()
-            const a = get(drag.current)
-            if (a && a !== x) {
-              const before = e.clientY - e.currentTarget.getBoundingClientRect().top < 10
-              move(a, before ? x.parent : x.id, before ? x : undefined)
-            }
+            const target = treeDrop(e, x)
+            if (target) move(target.moving, target.parent, target.zone === 'inside' ? undefined : x, target.zone === 'after')
+            draggedNote.current = ''
             drag.current = ''
             overSet('')
           }}
         >
-          {kids.length ? (
-            <button title={expanded ? '收合' : '展開'} onClick={() => toggle(x.id)}>
+          {kids.length || x.folder ? (
+            <button aria-expanded={expanded} title={expanded ? '收合' : '展開'} onMouseDown={e => e.preventDefault()} onClick={() => toggle(x.id)}>
               {expanded ? <ChevronDown /> : <ChevronRight />}
             </button>
           ) : (
             <span className="spacer" />
           )}
-          <button className="grow" aria-current={active} title={label(x, privacyMode)} onClick={() => go(x.id)}>
-            {x.folder ? <Folder className="folderIcon" /> : x.pageMeta?.icon && !(privacyMode && x.private) ? <span className="treeIcon">{x.pageMeta.icon}</span> : <FileText />}
+          <button className="grow" aria-current={active} title={label(x, privacyMode)} aria-expanded={x.folder ? expanded : undefined}
+            onClick={(e) => {
+              if (!x.folder) return go(x.id)
+              toggle(x.id)
+              if (e.detail) editorFocus.current?.focus({ preventScroll: true })
+            }}>
+            {x.folder ? (expanded ? <FolderOpen className="folderIcon" /> : <Folder className="folderIcon" />) : x.pageMeta?.icon && !(privacyMode && x.private) ? <span className="treeIcon">{x.pageMeta.icon}</span> : <FileText />}
             <span>{label(x, privacyMode)}</span>
             {x.private && <Shield className="tinyIcon" />}
             {x.locked && <Lock className="tinyIcon" />}
             {x.pinned && <Pin />}
           </button>
+          {x.folder && <button className="more createChild" title={'在「' + label(x, privacyMode) + '」新增'} onClick={e => createMenu(e, x.id)}><Plus /></button>}
           <button
             className="more"
             aria-label={label(x, privacyMode) + ' 的選單'}
@@ -643,15 +871,16 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           </button>
         </div>
         {expanded && kids.length > 0 && (
-          <div className={depth < 5 ? 'nested' : ''}>
-            {kids.filter((v) => !folder || v.folder).map((v) => tree(v, depth + 1))}
+          <div className="nested">
+            {kids.map((v) => tree(v))}
           </div>
         )}
       </div>
     )
   }
 
-  function openTemplates() {
+  function openTemplates(start: 'list' | 'blank' | 'copy' = 'list') {
+    setTemplateStart(start)
     open('範本')
     void refreshAdminData()
   }
@@ -662,8 +891,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       <section>
         <div className="sec">
           <button aria-expanded={!closed} onClick={() => toggle(key)}>
-            {closed ? <ChevronRight /> : <ChevronDown />}
             {key}
+            {closed ? <ChevronRight /> : <ChevronDown />}
           </button>
           {action}
         </div>
@@ -680,6 +909,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   }
 
   const hit = (h: Hit) => {
+    if (splitSearch.current) {
+      openSplit(h.id)
+      close()
+      return
+    }
     go(h.id, h.block)
     show('')
   }
@@ -693,7 +927,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   return (
     <div className={'app ' + (dark ? 'dark ' : '') + (privacyMode ? 'privacy-on' : '')} style={colorStyle}>
       {sidebar && (
-        <aside>
+        <aside aria-label="工作區">
           <header className="brand">
             <svg viewBox="0 0 32 32" width="23" height="23">
               <path fill="var(--ink)" d="M2 13 16 2l14 11v15a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z" />
@@ -701,20 +935,38 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               <path fill="white" d="m16 16 9-4v11l-9 4Z" />
             </svg>{' '}
             My EHome
+            <button
+              title="切換側邊欄"
+              aria-expanded="true"
+              onClick={() => {
+                if (showingList) show('')
+                side(false)
+              }}
+            >
+              <PanelLeft />
+            </button>
           </header>
           <button className="search" onClick={() => open('搜尋')}>
             <Search />
             搜尋筆記<kbd>Ctrl K</kbd>
           </button>
-          <nav>
-            <button className={panel === '最近開啟' ? 'wide active' : 'wide'} onClick={() => show(panel === '最近開啟' ? '' : '最近開啟')}>
+          <nav hidden={showingList} aria-label="筆記樹">
+            <button
+              className={panel === '最近開啟' ? 'wide active' : 'wide'}
+              onClick={() => show(panel === '最近開啟' ? '' : '最近開啟')}
+            >
               <Clock3 />
               最近開啟
             </button>
-            <button className="wide" onClick={openTemplates}>
-              <LayoutTemplate />
-              範本
-            </button>
+            <div className="templateNav">
+              <button className="wide" onClick={() => openTemplates()}>
+                <LayoutTemplate />
+                範本
+              </button>
+              <button title="新增範本" onClick={() => openTemplates('blank')}>
+                <Plus />
+              </button>
+            </div>
             {archivedItems.length > 0 && (
               <button
                 className={'wide' + (panel === '封存' ? ' active' : '')}
@@ -725,35 +977,38 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 <small>{archivedItems.length}</small>
               </button>
             )}
-            {activeLive.some((x) => x.fav) && section(
-              '我的最愛',
-              activeLive
-                .filter((x) => x.fav)
-                .map((x) => (
-                  <button className="wide favorite" key={x.id} title={label(x, privacyMode)} onClick={() => go(x.id)}>
-                    <FileText />
-                    <span>{label(x, privacyMode)}</span>
-                  </button>
-                )),
-            )}
+            {activeLive.some((x) => x.fav) &&
+              section(
+                '我的最愛',
+                activeLive
+                  .filter((x) => x.fav)
+                  .map((x) => (
+                    <button
+                      {...noteDrag(x)}
+                      className="wide favorite"
+                      key={x.id}
+                      title={label(x, privacyMode)}
+                      onClick={() => go(x.id)}
+                    >
+                      <FileText />
+                      <span>{label(x, privacyMode)}</span>
+                    </button>
+                  )),
+              )}
             {section(
               '筆記',
               children('').map((x) => tree(x)),
-              <>
-                <button title="新增資料夾" onClick={() => open('新增資料夾', '')}>
-                  <FolderPlus />
-                </button>
-                <button title="新增筆記 (Ctrl+N)" aria-label="新增筆記" onClick={() => add(folder?.id)}>
-                  <Plus />
-                </button>
-              </>,
+              <button title="在根目錄新增" onClick={(e) => createMenu(e)}>
+                <Plus />
+              </button>,
             )}
             {section(
               '標籤',
-              <div className="tags">
+              <div className="tagNav">
                 {tags.map((t) => (
-                  <button className="tag" key={t} aria-current={panel === '#' + t} onClick={() => show('#' + t)}>
-                    # {t}
+                  <button className="wide" key={t} title={t} onClick={() => showList('#' + t)}>
+                    <Hash />
+                    <span>{t}</span>
                   </button>
                 ))}
               </div>,
@@ -763,26 +1018,73 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 </button>
               ),
             )}
-            <section>
-              <div className="sec">
-                <button
-                  aria-label="垃圾桶"
-                  className={panel === '垃圾桶' ? 'active' : ''}
-                  onClick={() => show(panel === '垃圾桶' ? '' : '垃圾桶')}
-                >
-                  <Trash2 />
-                  垃圾桶{!!dead.length && <small>{dead.length}</small>}
-                </button>
-              </div>
-            </section>
           </nav>
+          {showingList && (
+            <div className="listing">
+              <header>
+                <button title="返回筆記樹" onClick={() => show('')}>
+                  <ChevronLeft />
+                </button>
+                <strong>
+                  {folder ? label(folder, privacyMode) : panel === 'all' ? '所有筆記' : panel}
+                </strong>
+                {folder && (
+                  <button title="在此新增筆記" onClick={() => add(folder.id)}>
+                    <Plus />
+                  </button>
+                )}
+              </header>
+              {panel === '垃圾桶' && <p>{p.retention ? '刪除後保留 30 天' : '永久保留'}</p>}
+              {!listing.length && <p>這裡尚無項目</p>}
+              {listing.map((x) =>
+                x.deletedAt ? (
+                  <div className="deleted" key={x.id}>
+                    <span>
+                      {label(x, privacyMode)}
+                      <small>{when(x.deletedAt)}</small>
+                    </span>
+                    <button title="還原" onClick={() => undoDelete(x)}>
+                      <ArchiveRestore />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    {...noteDrag(x)}
+                    key={x.id}
+                    className={n === x ? 'active' : ''}
+                    onClick={() => (x.folder ? showList(x.id) : go(x.id))}
+                  >
+                    <strong>
+                      {x.pinned && <Pin />}
+                      {label(x, privacyMode)}
+                    </strong>
+                    <small>
+                      {x.folder
+                        ? '資料夾'
+                        : privacyMode && x.private
+                          ? '私密內容已遮蔽'
+                          : x.blocks
+                              .map((b) => displayBlockText(b, privacyMode))
+                              .join(' ')
+                              .trim() || '空白筆記'}
+                    </small>
+                  </button>
+                ),
+              )}
+            </div>
+          )}
           <footer>
+            <button
+              aria-label="垃圾桶"
+              className={panel === '垃圾桶' ? 'wide active' : 'wide'}
+              onClick={() => show(panel === '垃圾桶' ? '' : '垃圾桶')}
+            >
+              <Trash2 />
+              垃圾桶{!!dead.length && <small>{dead.length}</small>}
+            </button>
             <button className="wide" onClick={() => open('設定')}>
               <Settings />
               設定
-              {(unreadCount > 0 || pendingBatches.length > 0) && (
-                <span className="badge">{unreadCount || pendingBatches.length}</span>
-              )}
             </button>
           </footer>
           <div
@@ -796,261 +1098,219 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           />
         </aside>
       )}
-      {panel && panel !== '資訊' && (
-        <div className="listing">
-          <header>
-            <strong>{folder ? label(folder, privacyMode) : panel === 'all' ? '所有筆記' : panel}</strong>
-            {folder && (
-              <button title="在此新增筆記" onClick={() => add(folder.id)}>
-                <Plus />
+      <div className="work">
+        <header className={splitNote && n ? 'parallelHeader' : ''}>
+          <div className="mainPaneHead" {...paneTarget('main')}>
+            {!sidebar && (
+              <button title="切換側邊欄" aria-expanded="false" onClick={() => side(true)}>
+                <PanelLeft />
               </button>
             )}
-            <button title="關閉列表" onClick={() => show('')}>
-              <X />
+            <button
+              aria-pressed={!!panel && panel !== '資訊'}
+              title="摘要列表"
+              onClick={() => (showingList ? show('') : showList(n?.parent || 'all'))}
+            >
+              <List />
             </button>
-          </header>
-          {panel === '垃圾桶' && <p>{p.retention ? '刪除後保留 30 天' : '永久保留'}</p>}
-          {!listing.length && <p>這裡尚無項目</p>}
-          {listing.map((x) =>
-            x.deletedAt ? (
-              <div className="deleted" key={x.id}>
-                <span>
-                  {label(x, privacyMode)}
-                  <small>{when(x.deletedAt)}</small>
-                </span>
-                <button title="還原" onClick={() => undoDelete(x)}>
-                  <ArchiveRestore />
+            {!sidebar && (
+              <>
+                <button title="搜尋" onClick={() => open('搜尋')}>
+                  <Search />
                 </button>
-              </div>
+                <button title="新增筆記" onClick={() => add()}>
+                  <Plus />
+                </button>
+              </>
+            )}
+            {showTabs ? (
+              <NoteTabs
+                get={get}
+                path={path}
+                noteDrag={noteDrag}
+                privacyMode={privacyMode}
+                openTabs={standaloneNoteId ? [activeId] : openTabs}
+                activeId={activeId}
+                go={go}
+                onClose={(ids, current) => prefs({ openTabs: ids, current })}
+              />
             ) : (
-              <button key={x.id} className={n === x ? 'active' : ''} onClick={() => go(x.id)}>
-                <strong>
-                  {x.pinned && <Pin />}
-                  {label(x, privacyMode)}
-                </strong>
-                <small>
-                  {x.folder
-                    ? '資料夾'
-                    : privacyMode && x.private
-                      ? '私密內容已遮蔽'
-                      : x.blocks
-                          .map((b) => displayBlockText(b, privacyMode))
-                          .join(' ')
-                          .trim() || '空白筆記'}
-                </small>
-              </button>
-            ),
-          )}
-        </div>
-      )}
-      <div className="work">
-        <header>
-          <button title="切換側邊欄" onClick={() => side(!sidebar)}>
-            <PanelLeft />
-          </button>
-          <button aria-pressed={!!panel && panel !== '資訊'} title="摘要列表" onClick={() => show(panel && panel !== '資訊' ? '' : n?.parent || 'all')}>
-            <List />
-          </button>
-          {!sidebar && (
-            <>
-              <button title="搜尋" onClick={() => open('搜尋')}>
-                <Search />
-              </button>
-              <button title="新增筆記" onClick={() => add()}>
-                <Plus />
-              </button>
-            </>
-          )}
-          {showTabs ? (
-            <div className="tabStrip" ref={tabStrip}>
-              <div className="tabsBar" role="tablist" aria-label="開啟的分頁">
-                {visibleTabs.map((tid) => {
-                  const tabNote = get(tid)
-                  if (!tabNote) return null
-                  return (
-                    <div
-                      key={tid}
-                      className={'tabChip' + (tid === n?.id ? ' active' : '')}
-                      role="tab"
-                      aria-selected={tid === n?.id}
-                    >
-                      <button
-                        className="tabLabel"
-                        title={path(tabNote)
-                          .map((x) => label(x, privacyMode))
-                          .join(' / ')}
-                        onClick={() => go(tid)}
-                      >
-                        {tabNote.pageMeta?.icon && !(privacyMode && tabNote.private)
-                          ? `${tabNote.pageMeta.icon} `
-                          : ''}
-                        {label(tabNote, privacyMode)}
+              <div className="crumbs">
+                {n &&
+                  path(n)
+                    .slice(-3, -1)
+                    .map((x, index) => (
+                      <button key={x.id} onClick={() => go(x.id)}>
+                        {index > 0 && <ChevronRight />}
+                        <span>{label(x, privacyMode)}</span>
                       </button>
-                      <button
-                        className="tabClose"
-                        title="關閉分頁"
-                        aria-label={'關閉分頁 ' + label(tabNote, privacyMode)}
-                        onClick={() => {
-                          const nextTabs = openTabs.filter((x) => x !== tid)
-                          const nextCurrent =
-                            tid === n?.id
-                              ? nextTabs[Math.min(openTabs.indexOf(tid), nextTabs.length - 1)] ||
-                                ''
-                              : p.current
-                          prefs({ openTabs: nextTabs, current: nextCurrent })
-                        }}
-                      >
-                        <X />
-                      </button>
-                    </div>
-                  )
-                })}
-              </div>
-
-              {tabsOverflow && (
-                <label className="tabPicker" title="切換分頁">
-                  <ChevronDown />
-                  <select
-                    aria-label="切換分頁"
-                    value={activeId}
-                    onChange={(e) => go(e.target.value)}
-                  >
-                    {openTabs.map((tid) => (
-                      <option key={tid} value={tid}>
-                        {label(get(tid)!, privacyMode)}
-                      </option>
                     ))}
-                  </select>
-                </label>
-              )}
-            </div>
-          ) : (
-            <div className="crumbs">
-              {n &&
-                path(n)
-                  .slice(-3, -1)
-                  .map((x, index) => (
-                    <button key={x.id} onClick={() => go(x.id)}>
-                      {index > 0 && <ChevronRight />}
-                      <span>{label(x, privacyMode)}</span>
-                    </button>
-                  ))}
-            </div>
-          )}
-          {n?.locked && (
-            <span className="pill" title="已鎖定，Agent 無法修改或刪除">
-              <Lock />
-              已鎖定
-            </span>
-          )}
-          {n?.private && (
-            <span className="pill" title="私密筆記">
-              <Shield />
-              私密
-            </span>
-          )}
-          {n?.archived && (
-            <span className="pill" title="已封存">
-              <Archive />
-              封存
-            </span>
-          )}
-          <small className="status">
-            {status === '已儲存' && <Check />}
-            {status}
-          </small>
-          {syncStatus && syncStatus.provider !== 'none' && (
-            <button
-              className={
-                'syncPill ' +
-                (syncStatus.state === 'error' || syncStatus.state === 'conflict' ? 'warn' : '')
-              }
-              title="查看同步狀態與衝突"
-              onClick={() => {
-                open('設定')
-                setSettingsTab('sync')
-              }}
-            >
-              {syncStatus.state === 'error' || syncStatus.state === 'conflict' ? (
-                <AlertTriangle />
-              ) : syncStatus.state === 'paused' ? (
-                <CloudOff />
-              ) : (
-                <Cloud />
-              )}
-              <span>
-                {syncStatus.state === 'syncing'
-                  ? '同步中'
-                  : syncStatus.state === 'paused'
-                    ? '已暫停'
-                    : syncStatus.state === 'conflict'
-                      ? `${syncStatus.conflictCount} 衝突`
-                      : syncStatus.state === 'error'
-                        ? '同步失敗'
-                        : '已同步'}
-              </span>
-            </button>
-          )}
-          <button
-            className={privacyMode ? 'active' : ''}
-            aria-label="隱私模式"
-            title={privacyMode ? '關閉隱私模式（顯示原文）' : '開啟隱私模式（遮蔽私密內容）'}
-            onClick={togglePrivacyMode}
-          >
-            {privacyMode ? <EyeOff /> : <Eye />}
-          </button>
-          {(unreadCount > 0 || pendingBatches.length > 0) && (
-            <button
-              className="active"
-              title="查看重要通知與待確認批次"
-              onClick={() => {
-                open('設定')
-                setSettingsTab('audit')
-                void home.notificationsReadAll().then(() => refreshAdminData())
-              }}
-            >
-              <Bell />
-            </button>
-          )}
-          <button
-            className="quickAction"
-            title="快速記事（保留草稿，Ctrl+Enter 儲存）"
-            onClick={() => open('快速記事')}
-          >
-            <Zap /><span>快速記事</span>
-          </button>
-          {n && (
-            <>
-              <button
-                aria-pressed={!!splitNote}
-                className={splitNote ? 'active' : ''}
-                title={splitNote ? '關閉分割檢視' : '分割檢視（左右分割或上下分割）'}
-                onClick={() => {
-                  if (splitNote) {
-                    prefs({ splitNoteId: '' })
-                  } else {
-                    const other = live.find((x) => !x.folder && x.id !== n.id)
-                    prefs({ splitNoteId: other ? other.id : n.id })
-                  }
-                }}
-              >
-                <Columns2 />
-              </button>
-              <button
-                className={n.fav ? 'gold' : ''}
-                title={n.fav ? '取消最愛' : '加入最愛'}
-                onClick={() => patch(n.id, { fav: !n.fav })}
-              >
-                <Star />
-              </button>
-              <button aria-pressed={panel === '資訊'} title="筆記資訊" onClick={() => show(panel === '資訊' ? '' : '資訊')}>
-                <PanelRight />
-              </button>
-              <button title="筆記選單" onClick={(e) => context(n.id, e.clientX, e.clientY)}>
+              </div>
+            )}
+            {splitNote && n && (
+              <button className="toolsTrigger" title="筆記工具" popoverTarget="paneTools">
                 <Ellipsis />
               </button>
-            </>
+            )}
+            <div
+              id="paneTools"
+              popover={splitNote && n ? 'auto' : undefined}
+              onClick={(e) => {
+                if (e.currentTarget.matches(':popover-open')) e.currentTarget.hidePopover()
+              }}
+            >
+              {n?.locked && (
+                <span className="pill" title="已鎖定，Agent 無法修改或刪除">
+                  <Lock />
+                  已鎖定
+                </span>
+              )}
+              {n?.private && (
+                <span className="pill" title="私密筆記">
+                  <Shield />
+                  私密
+                </span>
+              )}
+              {n?.archived && (
+                <span className="pill" title="已封存">
+                  <Archive />
+                  封存
+                </span>
+              )}
+              <small className="status">
+                {status === '已儲存' && <Check />}
+                {status}
+              </small>
+              {syncStatus && syncStatus.provider !== 'none' && (
+                <button
+                  className={
+                    'syncPill ' +
+                    (syncStatus.state === 'error' || syncStatus.state === 'conflict'
+                      ? 'warn'
+                      : '')
+                  }
+                  title="查看同步狀態與衝突"
+                  onClick={() => {
+                    open('設定')
+                    setSettingsTab('sync')
+                  }}
+                >
+                  {syncStatus.state === 'error' || syncStatus.state === 'conflict' ? (
+                    <AlertTriangle />
+                  ) : syncStatus.state === 'paused' ? (
+                    <CloudOff />
+                  ) : (
+                    <Cloud />
+                  )}
+                  <span>
+                    {syncStatus.state === 'syncing'
+                      ? '同步中'
+                      : syncStatus.state === 'paused'
+                        ? '已暫停'
+                        : syncStatus.state === 'conflict'
+                          ? `${syncStatus.conflictCount} 衝突`
+                          : syncStatus.state === 'error'
+                            ? '同步失敗'
+                            : '已同步'}
+                  </span>
+                </button>
+              )}
+              <button
+                className={privacyMode ? 'active' : ''}
+                aria-label="隱私模式"
+                title={privacyMode ? '關閉隱私模式（顯示原文）' : '開啟隱私模式（遮蔽私密內容）'}
+                onClick={togglePrivacyMode}
+              >
+                {privacyMode ? <EyeOff /> : <Eye />}
+                {splitNote && (privacyMode ? '關閉隱私模式' : '開啟隱私模式')}
+              </button>
+              {(unreadCount > 0 || pendingBatches.length > 0) && (
+                <button
+                  className="active"
+                  title="查看重要通知與待確認批次"
+                  onClick={() => {
+                    open('設定')
+                    setSettingsTab('audit')
+                    void home.notificationsReadAll().then(() => refreshAdminData())
+                  }}
+                >
+                  <Bell />
+                  {splitNote && '通知'}
+                </button>
+              )}
+              <button
+                className="quickAction"
+                title="快速記事（保留草稿，Ctrl+Enter 儲存）"
+                onClick={() => open('快速記事')}
+              >
+                <Zap />
+                <span>快速記事</span>
+              </button>
+              {n && (
+                <>
+                  {!splitNote && (
+                    <button
+                      title="左右分割檢視"
+                      onClick={() => {
+                        const other = live.find((x) => !x.folder && x.id !== n.id)
+                        openSplit(splitTabs.find((id) => id !== n.id) || other?.id || n.id)
+                      }}
+                    >
+                      <Columns2 />
+                    </button>
+                  )}
+                  <button
+                    className={n.fav ? 'gold' : ''}
+                    title={n.fav ? '取消最愛' : '加入最愛'}
+                    onClick={() => patch(n.id, { fav: !n.fav })}
+                  >
+                    <Star />
+                    {splitNote && (n.fav ? '取消最愛' : '加入最愛')}
+                  </button>
+                  <button
+                    aria-pressed={panel === '資訊'}
+                    title="筆記資訊"
+                    onClick={() => show(panel === '資訊' ? '' : '資訊')}
+                  >
+                    <PanelRight />
+                    {splitNote && '筆記資訊'}
+                  </button>
+                  <button title="筆記選單" onClick={(e) => context(n.id, e.clientX, e.clientY)}>
+                    <Ellipsis />
+                    {splitNote && '筆記選單'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+          {splitNote && n && (
+            <div className="splitPaneHead" {...paneTarget('split')}>
+              <NoteTabs
+                get={get}
+                path={path}
+                noteDrag={noteDrag}
+                privacyMode={privacyMode}
+                secondary
+                openTabs={splitTabs}
+                activeId={splitNote.id}
+                go={openSplit}
+                onClose={(ids, splitNoteId) => prefs({ splitTabs: ids, splitNoteId })}
+              />
+              <button
+                title="搜尋分割筆記"
+                onClick={() => {
+                  open('搜尋')
+                  splitSearch.current = true
+                }}
+              >
+                <Search />
+              </button>
+              <button title="關閉分割視窗" onClick={() => prefs({ splitNoteId: '' })}>
+                <X />
+              </button>
+            </div>
           )}
+          <WindowControls />
         </header>
         {(warning || status === '寫入失敗') && (
           <div className="alert">
@@ -1079,6 +1339,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         {n ? (
           <div className={splitNote ? 'splitWorkspace' : 'singleWorkspace'}>
             <main
+              {...paneTarget('main')}
               key={n.id}
               className={`font-${n.pageMeta?.font || p.fontFamily || 'sans'} size-${n.pageMeta?.fontSize || p.fontSize || 'md'}`}
             >
@@ -1122,7 +1383,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 </div>
                 <div className="meta">
                   {n.tags.map((t) => (
-                    <button className="tag" key={t} aria-current={panel === '#' + t} onClick={() => show('#' + t)}>
+                    <button className="tag" key={t} aria-current={panel === '#' + t} onClick={() => showList('#' + t)}>
                       # {t}
                     </button>
                   ))}
@@ -1196,29 +1457,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               </article>
             </main>
             {splitNote && (
-              <section className="splitPane" aria-label="分割檢視視窗">
-                <div className="splitPaneHead">
-                  <label className="splitPicker">
-                    切換筆記 <ChevronDown />
-                  <select
-                    aria-label="選擇分割筆記"
-                    value={splitNote.id}
-                    onChange={(e) => prefs({ splitNoteId: e.target.value })}
-                  >
-                    {live
-                      .filter((x) => !x.folder)
-                      .map((x) => (
-                        <option key={x.id} value={x.id}>
-                          {label(x, privacyMode)}
-                        </option>
-                      ))}
-                  </select>
-                  </label>
-                  <button title="關閉分割視窗" onClick={() => prefs({ splitNoteId: '' })}>
-                    <X />
-                  </button>
-                </div>
-                <div className={`splitPaneBody font-${splitNote.pageMeta?.font || p.fontFamily || 'sans'} size-${splitNote.pageMeta?.fontSize || p.fontSize || 'md'}`}>
+              <section {...paneTarget('split')} className="splitPane" aria-label="分割檢視視窗">
+                <div key={splitNote.id} className={`splitPaneBody font-${splitNote.pageMeta?.font || p.fontFamily || 'sans'} size-${splitNote.pageMeta?.fontSize || p.fontSize || 'md'}`}>
                   <article>
                     {privacyMode && splitNote.private ? (
                       <div className="title maskedTitle">私密筆記（已遮蔽）</div>
@@ -1237,7 +1477,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                       privacyMode={privacyMode}
                       fixedToolbar={Boolean(p.fixedToolbar)}
                       missingAssets={syncStatus?.missingAssets || []}
-                      go={(id) => prefs({ splitNoteId: id })}
+                      go={openSplit}
                       update={(id, blocks) => patch(id, { blocks })}
                       busy={busy}
                     />
@@ -1293,10 +1533,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               移動筆記
             </button>
             <button
-              onClick={() => {
-                open('範本')
-                void refreshAdminData()
-              }}
+              onClick={() => openTemplates('copy')}
             >
               <LayoutTemplate />
               另存為範本
@@ -1381,8 +1618,15 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           </div>
         </div>
       )}
-      {ctx && menu && (
+      {menu?.create && (
+        <div className="float options createMenu" style={{left: menu.x, top: menu.y}}>
+          <button onClick={() => add(menu.id)}><FilePlus2 />新增筆記</button>
+          <button onClick={() => open('新增資料夾', menu.id)}><FolderPlus />新增資料夾</button>
+        </div>
+      )}
+      {ctx && menu && !menu.create && (
         <div className="float options noteMenu" style={{ left: menu.x, top: menu.y }}>
+          {ctx.folder && <button onClick={() => { close(); showList(ctx.id) }}><List />摘要列表</button>}
           {ctx.parent && get(ctx.parent) && (
             <button onClick={() => go(ctx.parent)}>
               <Folder />
@@ -1391,7 +1635,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           )}
           {!sidebar && (
             <>
-              <button onClick={openTemplates}><LayoutTemplate />範本</button>
+              <button onClick={() => openTemplates()}><LayoutTemplate />範本</button>
               <button onClick={() => open('設定')}><Settings />設定</button>
               <hr />
             </>
@@ -1487,13 +1731,13 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         <div
           className="overlay"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) close()
+            if (e.target === e.currentTarget && (!templateGuard.current || templateGuard.current())) close()
           }}
         >
           <div className={'dialog' + (dialog === '設定' ? ' wideDialog' : '')} role="dialog" aria-label={dialog}>
             <header>
               <strong>{dialog}</strong>
-              <button title="關閉" onClick={close}>
+              <button title="關閉" onClick={() => { if (!templateGuard.current || templateGuard.current()) close() }}>
                 <X />
               </button>
             </header>
@@ -1527,6 +1771,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             )}
             {dialog === '範本' && (
               <TemplatesDialog
+                start={templateStart}
+                guard={templateGuard}
+                items={items}
+                flush={flush}
+                privacyMode={privacyMode}
                 currentNote={n}
                 templates={templates}
                 onRefresh={refreshAdminData}
@@ -2161,6 +2410,7 @@ home
           className={dark ? 'app dark' : 'app'}
           style={{ '--accent': accent, '--ink': themeColor(accent, dark) } as CSSProperties}
         >
+          <WindowControls />
           <QuickNotePane items={initial.items} privacyMode={privacyMode} standalone />
         </div>,
       )
@@ -2176,7 +2426,8 @@ home
   })
   .catch(() =>
     root.render(
-      <div className="empty">
+      <div className="app empty">
+        <WindowControls />
         無法讀取筆記。請檢查資料目錄及權限，原始檔案未被覆寫。
         <button onClick={() => location.reload()}>重新讀取</button>
       </div>,

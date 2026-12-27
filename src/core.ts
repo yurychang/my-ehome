@@ -63,7 +63,7 @@ import {
   type SyncStatus,
   type TableMeta,
   type TemplateItem,
-  type TypedPropertyValue,
+  type TemplateEdit,
 } from './model.ts'
 import {
   computeBacklinks,
@@ -723,13 +723,14 @@ export class CoreService {
     titleTemplate?: string
     tags?: string[]
     blocks?: Block[]
+    typedProperties?: TemplateItem['typedProperties']
   }): TemplateItem {
     const name = input.name?.trim()
     if (!name) throw new CoreError(422, 'INVALID_ARGUMENT', '範本名稱不可為空')
     let sourceBlocks: Block[] = []
     let titleTemplate = input.titleTemplate || ''
     let tags = input.tags ? [...input.tags] : []
-    let typedProperties: Record<string, TypedPropertyValue> | undefined
+    let typedProperties = structuredClone(input.typedProperties)
 
     if (input.noteId) {
       const src = this.lib.items.find((x) => x.id === input.noteId)
@@ -764,6 +765,33 @@ export class CoreService {
     this.store.save(this.lib, { actor: USER_ACTOR, summary: `建立範本「${name}」`, recordHistory: false })
     this.scheduleAutoSync()
     return structuredClone(tpl)
+  }
+
+  userTemplatesUpdate(id: string, input: TemplateEdit): TemplateItem {
+    const previous = this.store.templates
+    const template = previous.find((t) => t.id === id)
+    if (!template) throw new CoreError(404, 'NOT_FOUND', '找不到指定範本')
+    if (template.updatedAt !== input.updatedAt)
+      throw new CoreError(409, 'CONFLICT', '範本已在其他視窗或裝置修改，請重新開啟後再編輯。')
+    const name = input.name?.trim()
+    if (!name || !Array.isArray(input.blocks))
+      throw new CoreError(422, 'INVALID_ARGUMENT', '請確認範本名稱與內容')
+    const next: TemplateItem = {
+      ...template,
+      name,
+      titleTemplate: input.titleTemplate?.trim() || undefined,
+      blocks: input.blocks.length ? normalize(structuredClone(input.blocks)) : [block()],
+      updatedAt: Math.max(Date.now(), template.updatedAt + 1),
+    }
+    this.store.templates = previous.map((t) => t.id === id ? next : t)
+    try {
+      this.store.save(this.lib, { actor: USER_ACTOR, summary: `更新範本「${name}」`, recordHistory: false })
+    } catch (error) {
+      this.store.templates = previous
+      throw error
+    }
+    this.scheduleAutoSync()
+    return structuredClone(next)
   }
 
   userTemplatesDelete(id: string): void {
