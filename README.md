@@ -1,6 +1,6 @@
 # My EHome
 
-Windows x64 個人筆記桌面版 · Phase 3 (MVP)。Local First、Agent Friendly，可斷網使用，無需帳號。支援本機資料夾、GitHub（預設私人庫）與 Google Drive 同步、三方合併與衝突解決、按需附件下載、外部 JSON 自動更新與 Markdown / JSON / ZIP 交換。選取的主色、側欄寬度、Agent 授權與憑證皆僅保存於本機，不會同步至其他裝置。
+Windows x64 個人筆記桌面版 · Phase 4（v0.4.0）。Local First、Agent Friendly，可斷網使用，無需帳號。涵蓋本機筆記、Agent 授權與細粒度私密投影、跨裝置同步與格式交換，以及音訊/錄音/影片/PDF、進階圖片、結構化表格、多欄、同步嵌入、反向連結、範本、自訂屬性、複合搜尋、分頁與左右分割、獨立視窗、快速記事與頁面個人化。選取的主色、側欄寬度、分頁、快速記事草稿與 Agent 憑證皆僅保存於本機，不會同步至其他裝置。
 
 ## 使用
 
@@ -9,12 +9,14 @@ Windows x64 個人筆記桌面版 · Phase 3 (MVP)。Local First、Agent Friendl
 | 需求 | 操作 |
 | --- | --- |
 | 新增 | 左上角加號或 Ctrl+N。標題可以留空。 |
-| 混合內容 | 空白行按 / 或選「新增區塊」。貼圖、拖入檔案、選取文字套用樣式，或從左邊把手調整順序。 |
+| 混合內容 | 空白行按 / 或選「新增區塊」。支援文字、表格（可排序與篩選）、圖片（旋轉/裁切/縮放/對齊/並排/說明/放大/替換）、音訊與錄音、影片、PDF 預覽、日期、地點、多欄與同步嵌入。 |
+| 範本、屬性與反向連結 | 頂列「範本」建立並套用共用範本（自動展開日期時間）；右側「筆記資訊」顯示反向連結、11 種型別自訂屬性與版本歷史；點擊「頁面樣式」調整圖示、封面、目錄、全寬、字型與字級。 |
+| 分頁、分割與快速記事 | 開啟多篇筆記自動出現分頁列；頂列可切換左右分割、獨立視窗或快速記事（全域快捷鍵 `Ctrl+Shift+N` 或系統匣，支援文字/貼圖/拖檔/錄音，`Ctrl+Enter` 儲存關閉，意外關閉自動保留草稿）。 |
 | 清單 | 在勾選框按 Tab 或 Shift+Tab 調整層級。筆記選單可隱藏已完成項目。 |
 | 整理 | 在筆記樹按右鍵建立子頁面、移動、改名、置頂、封存、鎖定或設為私密。拖曳到項目上緣插入同層，拖到中央改變歸屬。 |
 | 私密與隱私模式 | 選取文字點「設為私密」，或由區塊/筆記選單設為私密。右上角眼睛圖示一鍵切換全域隱私模式，遮蔽畫面與搜尋摘要而不重寫原檔。 |
 | 版本歷史 | 點右上角「筆記資訊」查看建立者、修改者與版本歷史，可一鍵還原並保留原有紀錄。 |
-| 查找 | Ctrl+K 搜尋正文、標籤與檔名，點結果定位。本人可搜尋私密原文。 |
+| 查找 | `Ctrl+K` 複合搜尋（支援 `AND` / `OR` / `NOT`、資料夾、階層父標籤、區塊類型、未勾選項目、表格篩選、OCR/逐字稿與儲存搜尋條件）。本人可搜尋私密原文。 |
 | 還原 | 從標籤下方的「垃圾桶」還原。預設 30 天，在開啟資料庫時清理到期筆記。可在設定改為永久保留。 |
 | 配色 | 左下「設定」選跟隨系統、淺色或深色。六組主色或自訂選色器立即生效。重設外觀會一併重設側欄寬度。 |
 | Agent 與 API | 左下「設定 → Agent 權限 / 操作紀錄 / API 服務」建立專屬 Bearer 憑證、檢視操作紀錄、審核大量批次或控制本機常駐核心。 |
@@ -47,10 +49,11 @@ npm start
 npm run smoke
 npm run smoke:p2
 npm run smoke:p3
+npm run smoke:p4
 npm run package
 ```
 
-打包後可在獨立 PowerShell 工作階段設定 `$env:PACKAGED='1'` 並執行 `node tests/smoke.mjs`、`node tests/smoke-phase2.mjs` 與 `node tests/smoke-phase3.mjs`。測試會在 `.test-data` 建立隔離資料與視窗截圖，不影響正式筆記。
+打包後可在獨立 PowerShell 工作階段設定 `$env:PACKAGED='1'` 並執行 `node tests/smoke.mjs`、`node tests/smoke-phase2.mjs`、`node tests/smoke-phase3.mjs` 與 `node tests/smoke-phase4.mjs`。測試會在 `.test-data` 建立隔離資料與視窗截圖，不影響正式筆記。
 
 [完整規格](.scratch/my-ehome/spec.md) · [路線圖](docs/product/roadmap.md) · [驗收規格](docs/development/acceptance-criteria.md) · [Agent 操作指南](docs/api/agent-skill.md) · [領域詞彙](GLOSSARY.md)
 

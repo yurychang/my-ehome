@@ -27,26 +27,32 @@ import {
   type Asset,
   type AuditEntry,
   type AuditOutcome,
+  type BacklinkItem,
   type BatchItemChange,
   type BatchMode,
   type BatchOperation,
   type BatchRecord,
   type Block,
+  type CompoundSearchFilter,
   type CreateAgentInput,
   type Entry,
   type ExportFormat,
   type ExternalIssue,
   type Hit,
+  type ImageMeta,
   type ImportConflictPolicy,
   type ImportPreview,
   type ImportResult,
   type Kind,
   type Library,
+  type LocationMeta,
   type NotificationItem,
   type NotificationKind,
+  type QuickNoteDraft,
   type RecoveryPoint,
   type RevisionRecord,
   type Run,
+  type SavedSearch,
   type SyncConfig,
   type SyncConfigSummary,
   type SyncConflict,
@@ -55,7 +61,17 @@ import {
   type SyncInitialMode,
   type SyncPreview,
   type SyncStatus,
+  type TableMeta,
+  type TemplateItem,
+  type TypedPropertyValue,
 } from './model.ts'
+import {
+  computeBacklinks,
+  expandTemplateTokens,
+  matchesHierarchyTag,
+  runCompoundSearch,
+  toUserHits,
+} from './search.ts'
 import {
   CoreError,
   canAgentSeeAsset,
@@ -114,10 +130,19 @@ type InputBlock = {
   depth?: number
   checked?: boolean
   cells?: string[][]
+  privateCells?: Record<string, string>
+  tableMeta?: TableMeta
   private?: boolean
   assetId?: string
   assetName?: string
+  imageMeta?: ImageMeta
+  ocrText?: string
+  transcript?: string
+  dateValue?: string
+  location?: LocationMeta
   target?: string
+  targetBlockId?: string
+  columns?: InputBlock[][]
 }
 
 export class CoreService {
@@ -644,6 +669,261 @@ export class CoreService {
   }
 
   // =========================================================================
+  // Phase 4: Compound Search, Saved Searches, Templates, Backlinks, Tags, Quick Note
+  // =========================================================================
+
+  userCompoundSearch(query: string, filter: CompoundSearchFilter = {}): Hit[] {
+    const res = runCompoundSearch(this.lib.items, query, filter, {
+      secret: this.store.secret,
+      agent: null,
+    })
+    return toUserHits(res)
+  }
+
+  userSavedSearchesList(): SavedSearch[] {
+    return structuredClone(this.store.savedSearches)
+  }
+
+  userSavedSearchesSave(input: {
+    name: string
+    query: string
+    filter: CompoundSearchFilter
+  }): SavedSearch {
+    const name = input.name?.trim()
+    if (!name) throw new CoreError(422, 'INVALID_ARGUMENT', '已儲存搜尋名稱不可為空')
+    const item: SavedSearch = {
+      id: uid(),
+      name,
+      query: input.query || '',
+      filter: structuredClone(input.filter || {}),
+      createdAt: Date.now(),
+    }
+    this.store.savedSearches = [...this.store.savedSearches, item]
+    this.store.save(this.lib, { actor: USER_ACTOR, summary: `儲存搜尋「${name}」`, recordHistory: false })
+    this.scheduleAutoSync()
+    return structuredClone(item)
+  }
+
+  userSavedSearchesDelete(id: string): void {
+    this.store.savedSearches = this.store.savedSearches.filter((s) => s.id !== id)
+    this.store.save(this.lib, { actor: USER_ACTOR, summary: '刪除已儲存搜尋', recordHistory: false })
+    this.scheduleAutoSync()
+  }
+
+  userTemplatesList(): TemplateItem[] {
+    return structuredClone(this.store.templates)
+  }
+
+  userTemplatesCreate(input: {
+    name: string
+    description?: string
+    scope: 'note' | 'blocks'
+    noteId?: string
+    blockIds?: string[]
+    titleTemplate?: string
+    tags?: string[]
+    blocks?: Block[]
+  }): TemplateItem {
+    const name = input.name?.trim()
+    if (!name) throw new CoreError(422, 'INVALID_ARGUMENT', '範本名稱不可為空')
+    let sourceBlocks: Block[] = []
+    let titleTemplate = input.titleTemplate || ''
+    let tags = input.tags ? [...input.tags] : []
+    let typedProperties: Record<string, TypedPropertyValue> | undefined
+
+    if (input.noteId) {
+      const src = this.lib.items.find((x) => x.id === input.noteId)
+      if (!src) throw new CoreError(404, 'NOT_FOUND', '找不到來源筆記')
+      if (input.scope === 'blocks' && input.blockIds?.length) {
+        const idSet = new Set(input.blockIds)
+        sourceBlocks = src.blocks.filter((b) => idSet.has(b.id)).map((b) => structuredClone(b))
+      } else {
+        sourceBlocks = src.blocks.map((b) => structuredClone(b))
+        titleTemplate = titleTemplate || src.title
+        tags = tags.length ? tags : [...src.tags]
+        if (src.typedProperties) typedProperties = structuredClone(src.typedProperties)
+      }
+    } else if (input.blocks?.length) {
+      sourceBlocks = input.blocks.map((b) => structuredClone(b))
+    }
+
+    const now = Date.now()
+    const tpl: TemplateItem = {
+      id: uid(),
+      name,
+      ...(input.description ? { description: input.description } : {}),
+      scope: input.scope,
+      ...(titleTemplate ? { titleTemplate } : {}),
+      ...(tags.length ? { tags } : {}),
+      ...(typedProperties ? { typedProperties } : {}),
+      blocks: sourceBlocks.length ? sourceBlocks : [block('p', '')],
+      createdAt: now,
+      updatedAt: now,
+    }
+    this.store.templates = [...this.store.templates, tpl]
+    this.store.save(this.lib, { actor: USER_ACTOR, summary: `建立範本「${name}」`, recordHistory: false })
+    this.scheduleAutoSync()
+    return structuredClone(tpl)
+  }
+
+  userTemplatesDelete(id: string): void {
+    this.store.templates = this.store.templates.filter((t) => t.id !== id)
+    this.store.save(this.lib, { actor: USER_ACTOR, summary: '刪除範本', recordHistory: false })
+    this.scheduleAutoSync()
+  }
+
+  private instantiateTemplateBlocks(blocks: Block[], now: Date, actor: Actor): Block[] {
+    const cloneBlk = (b: Block): Block => {
+      const cloned = structuredClone(b)
+      cloned.id = uid()
+      cloned.revision = uid()
+      cloned.text = expandTemplateTokens(cloned.text || '', now)
+      if (cloned.runs?.length) {
+        cloned.runs = cloned.runs.map((r) => ({ ...r, text: expandTemplateTokens(r.text, now) }))
+        cloned.text = runsToText(cloned.runs)
+        cloned.html = runsToHtml(cloned.runs)
+      } else if (cloned.html) {
+        cloned.html = expandTemplateTokens(cloned.html, now)
+      }
+      if (cloned.type === 'date' && (!cloned.dateValue || cloned.dateValue.includes('{{'))) {
+        cloned.dateValue = expandTemplateTokens(cloned.dateValue || '{{date}}', now)
+      }
+      if (cloned.columns) {
+        cloned.columns = cloned.columns.map((col) => col.map((sub) => cloneBlk(sub)))
+      }
+      cloned.updatedBy = actor.name
+      cloned.updatedAt = now.getTime()
+      return cloned
+    }
+    return normalize(blocks.map(cloneBlk))
+  }
+
+  userTemplatesApply(
+    id: string,
+    opts: { parent?: string; targetNoteId?: string } = {},
+  ): { entry: Entry; library: Library } {
+    const tpl = this.store.templates.find((t) => t.id === id)
+    if (!tpl) throw new CoreError(404, 'NOT_FOUND', '找不到指定範本')
+    const now = new Date()
+    const expandedBlocks = this.instantiateTemplateBlocks(tpl.blocks, now, USER_ACTOR)
+
+    if (opts.targetNoteId) {
+      const target = this.lib.items.find((x) => x.id === opts.targetNoteId && !x.deletedAt)
+      if (!target) throw new CoreError(404, 'NOT_FOUND', '找不到目標筆記')
+      const nextBlocks = normalize([...target.blocks, ...expandedBlocks])
+      const nextItems = change(this.lib.items, target.id, { blocks: nextBlocks }, USER_ACTOR)
+      const nextLib: Library = { ...this.lib, items: nextItems }
+      this.store.save(nextLib, { actor: USER_ACTOR, summary: `套用範本「${tpl.name}」` })
+      this.lib = structuredClone(nextLib)
+      this.bumpVersion()
+      this.scheduleAutoSync()
+      return { entry: this.lib.items.find((x) => x.id === target.id)!, library: this.userLoad() }
+    }
+
+    const title = expandTemplateTokens(tpl.titleTemplate || tpl.name, now)
+    const created = entry(opts.parent || '', false, title, USER_ACTOR)
+    created.tags = [...(tpl.tags || [])]
+    if (tpl.typedProperties) created.typedProperties = structuredClone(tpl.typedProperties)
+    created.blocks = expandedBlocks
+    const nextLib: Library = {
+      items: [...this.lib.items, created],
+      prefs: { ...this.lib.prefs, current: created.id },
+    }
+    this.store.save(nextLib, { actor: USER_ACTOR, summary: `由範本「${tpl.name}」建立筆記` })
+    this.lib = structuredClone(nextLib)
+    this.bumpVersion()
+    this.scheduleAutoSync()
+    return { entry: structuredClone(created), library: this.userLoad() }
+  }
+
+  userBacklinks(noteId: string): BacklinkItem[] {
+    return computeBacklinks(this.lib.items, noteId, { secret: this.store.secret, agent: null })
+  }
+
+  userMergeTags(fromTag: string, toTag: string): Library {
+    const from = fromTag.trim()
+    const to = toTag.trim()
+    if (!from || !to) throw new CoreError(422, 'INVALID_ARGUMENT', '標籤名稱不可為空')
+    const nextItems = this.lib.items.map((n) => {
+      if (n.deletedAt || !n.tags.some((t) => t === from || t.startsWith(from + '/'))) return n
+      const nextTags = [
+        ...new Set(
+          n.tags.map((t) =>
+            t === from ? to : t.startsWith(from + '/') ? to + t.slice(from.length) : t,
+          ),
+        ),
+      ]
+      return { ...n, tags: nextTags, updated: Date.now(), updatedBy: USER_ACTOR.name, revision: uid() }
+    })
+    const nextLib: Library = { ...this.lib, items: nextItems }
+    this.store.save(nextLib, { actor: USER_ACTOR, summary: `合併標籤 ${from} → ${to}` })
+    this.lib = structuredClone(nextLib)
+    this.bumpVersion()
+    this.scheduleAutoSync()
+    return this.userLoad()
+  }
+
+  userRenameTag(fromTag: string, toTag: string): Library {
+    return this.userMergeTags(fromTag, toTag)
+  }
+
+  userQuickDraftLoad(): QuickNoteDraft | null {
+    return this.store.loadQuickDraft()
+  }
+
+  userQuickDraftSave(draft: QuickNoteDraft): void {
+    this.store.saveQuickDraft({ ...draft, updatedAt: Date.now() })
+  }
+
+  userQuickDraftClear(): void {
+    this.store.clearQuickDraft()
+  }
+
+  userQuickCommit(draft: QuickNoteDraft): { entry: Entry; library: Library } {
+    const newBlocks: Block[] = []
+    const textLines = (draft.text || '').replace(/\r\n/g, '\n').split('\n').filter((l) => l.length > 0)
+    for (const line of textLines) newBlocks.push(block('p', line))
+    for (const item of draft.assets || []) {
+      const b = block(item.kind, '')
+      b.asset = item.asset
+      newBlocks.push(b)
+    }
+    if (!newBlocks.length) throw new CoreError(422, 'INVALID_ARGUMENT', '快速記事內容不可為空')
+
+    let targetEntry: Entry
+    let nextItems: Entry[]
+    if (draft.mode === 'append' && draft.targetNoteId) {
+      const target = this.lib.items.find((x) => x.id === draft.targetNoteId && !x.deletedAt)
+      if (!target) throw new CoreError(404, 'NOT_FOUND', '找不到要追加的目標筆記')
+      const mergedTags = [...new Set([...target.tags, ...(draft.tags || [])])]
+      nextItems = change(
+        this.lib.items,
+        target.id,
+        { blocks: normalize([...target.blocks, ...newBlocks]), tags: mergedTags },
+        USER_ACTOR,
+      )
+      targetEntry = nextItems.find((x) => x.id === target.id)!
+    } else {
+      const created = entry(draft.folderId || '', false, (draft.title || '').trim(), USER_ACTOR)
+      created.tags = [...new Set((draft.tags || []).map((t) => t.trim()).filter(Boolean))]
+      created.blocks = normalize(newBlocks)
+      nextItems = [...this.lib.items, created]
+      targetEntry = created
+    }
+
+    const nextLib: Library = {
+      items: nextItems,
+      prefs: { ...this.lib.prefs, current: targetEntry.id },
+    }
+    this.store.save(nextLib, { actor: USER_ACTOR, summary: '快速記事儲存' })
+    this.store.clearQuickDraft()
+    this.lib = structuredClone(nextLib)
+    this.bumpVersion()
+    this.scheduleAutoSync()
+    return { entry: structuredClone(targetEntry), library: this.userLoad() }
+  }
+
+  // =========================================================================
   // Agent Authentication & Audit Helpers
   // =========================================================================
 
@@ -827,10 +1107,15 @@ export class CoreService {
     if (p.deletePrivate) actions.push('delete_private')
 
     return {
-      version: '0.3.0',
+      version: '0.4.0',
       apiVersion: 'v1',
       formats: ['json', 'markdown', 'text', 'outline'],
       exchangeFormats: ['markdown', 'json', 'zip'],
+      blockTypes: [
+        'p', 'h1', 'h2', 'h3', 'bullet', 'number', 'check', 'quote', 'line', 'code',
+        'url', 'table', 'link', 'embed', 'image', 'audio', 'video', 'pdf', 'file',
+        'date', 'location', 'columns',
+      ],
       bulkConfirmationThreshold: BULK_THRESHOLD,
       actions,
       agent: {
@@ -906,14 +1191,7 @@ export class CoreService {
     agent: AgentConfig,
     input: {
       query?: string
-      filter?: {
-        folderId?: string
-        tag?: string
-        archived?: boolean
-        includeTrash?: boolean
-        fav?: boolean
-        pinned?: boolean
-      }
+      filter?: CompoundSearchFilter
       fields?: string[]
       sort?: 'updated' | 'created' | 'title'
       limit?: number
@@ -921,69 +1199,35 @@ export class CoreService {
     },
   ) {
     if (!agent.permissions.read) this.deny(agent, 'search', 'search', '', 403, 'FORBIDDEN', '無讀取權限')
-    const q = (input.query || '').trim().toLowerCase()
-    const filter = input.filter || {}
-    const allowTrash = Boolean(filter.includeTrash && agent.permissions.readTrash)
-
-    const matched: Array<{
-      noteId: string
-      title: string
-      revision: string
-      parent: string
-      tags: string[]
-      archived: boolean
-      locked: boolean
-      updated: number
-      created: number
-      matches: Array<{ blockId: string; snippet: string }>
-    }> = []
-
-    for (const n of this.lib.items) {
-      if (n.folder) continue
-      if (!canAgentSeeEntry(agent, this.lib.items, n, { allowTrash })) continue
-      if (filter.folderId !== undefined && n.parent !== filter.folderId) continue
-      if (filter.tag && !n.tags.includes(filter.tag)) continue
-      if (filter.archived !== undefined && Boolean(n.archived) !== filter.archived) continue
-      if (filter.fav !== undefined && Boolean(n.fav) !== filter.fav) continue
-      if (filter.pinned !== undefined && Boolean(n.pinned) !== filter.pinned) continue
-
-      // CRITICAL (A05): Project FIRST, then match ONLY against projected text/tags/filenames!
-      const proj = projectNoteForAgent(this.store.secret, agent, this.lib.items, n)
-      const hits: Array<{ blockId: string; snippet: string }> = []
-      if (!q) {
-        hits.push({ blockId: '', snippet: proj.displayTitle })
-      } else {
-        const headerText = [proj.title, ...proj.tags].join(' ')
-        if (headerText.toLowerCase().includes(q)) {
-          hits.push({ blockId: '', snippet: headerText.slice(0, 140) })
-        }
-        for (const b of proj.blocks) {
-          if (b.private && !agent.permissions.readPrivate) continue
-          const parts: string[] = []
-          if (b.text) parts.push(b.text)
-          if (b.asset?.name) parts.push(b.asset.name)
-          if (b.cells) parts.push(b.cells.flat().join(' '))
-          const combined = parts.join(' ')
-          if (combined.toLowerCase().includes(q)) {
-            hits.push({ blockId: b.id, snippet: combined.slice(0, 160) })
-          }
-        }
-      }
-      if (hits.length > 0) {
-        matched.push({
-          noteId: proj.id,
-          title: proj.displayTitle,
-          revision: proj.revision,
-          parent: proj.parent,
-          tags: proj.tags,
-          archived: proj.archived,
-          locked: proj.locked,
-          updated: proj.updated,
-          created: proj.created,
-          matches: hits,
-        })
-      }
+    const filter: CompoundSearchFilter = {
+      ...(input.filter || {}),
+      includeTrash: Boolean(input.filter?.includeTrash && agent.permissions.readTrash),
     }
+
+    // CRITICAL (A05 & A18): runCompoundSearch projects FIRST for Agent so private text,
+    // private table cells, and private image OCR/audio transcripts can NEVER match!
+    const rawHits = runCompoundSearch(this.lib.items, input.query || '', filter, {
+      secret: this.store.secret,
+      agent,
+    })
+
+    const byId = new Map(this.lib.items.map((x) => [x.id, x]))
+    const matched = rawHits.map((r) => {
+      const note = byId.get(r.noteId)!
+      return {
+        noteId: r.noteId,
+        title: r.title,
+        revision: note.revision,
+        parent: note.parent,
+        tags: r.tags,
+        archived: Boolean(note.archived),
+        locked: Boolean(note.locked),
+        updated: note.updated,
+        created: note.created,
+        matchSource: r.matchSource,
+        matches: [{ blockId: r.blockId, snippet: r.snippet }],
+      }
+    })
 
     if (input.sort === 'created') matched.sort((a, b) => b.created - a.created)
     else if (input.sort === 'title') matched.sort((a, b) => a.title.localeCompare(b.title))
@@ -1088,14 +1332,41 @@ export class CoreService {
       if (kind === 'check') b.checked = Boolean(item.checked)
       if (wantsPrivateBlock) b.private = true
       if (item.cells) b.cells = item.cells
+      if (item.privateCells) {
+        if (!agent.permissions.createPrivate) {
+          this.deny(agent, 'block.create_private', 'block', '', 403, 'FORBIDDEN', '無權建立私密表格儲存格')
+        }
+        b.privateCells = { ...item.privateCells }
+      }
+      if (item.tableMeta) b.tableMeta = structuredClone(item.tableMeta)
+      if (item.imageMeta) b.imageMeta = structuredClone(item.imageMeta)
+      if (item.ocrText !== undefined) b.ocrText = String(item.ocrText)
+      if (item.transcript !== undefined) b.transcript = String(item.transcript)
+      if (item.dateValue !== undefined) b.dateValue = String(item.dateValue)
+      if (item.location) b.location = structuredClone(item.location)
       if (item.target) b.target = item.target
+      if (item.targetBlockId) b.targetBlockId = item.targetBlockId
+      if (kind === 'columns' && Array.isArray(item.columns)) {
+        b.columns = item.columns.map((col) => this.buildBlocksFromInput(agent, col))
+      }
       if (item.assetId) {
         // Verify asset exists
         this.store.asset(item.assetId)
+        const storedMeta = this.store.getAssetMeta(item.assetId)
         b.asset = {
           hash: item.assetId,
-          name: item.assetName || item.assetId.slice(0, 12),
-          mime: kind === 'image' ? 'image/png' : 'application/octet-stream',
+          name: item.assetName || storedMeta?.name || item.assetId.slice(0, 12),
+          mime:
+            storedMeta?.mime ||
+            (kind === 'image'
+              ? 'image/png'
+              : kind === 'audio'
+                ? 'audio/webm'
+                : kind === 'video'
+                  ? 'video/mp4'
+                  : kind === 'pdf'
+                    ? 'application/pdf'
+                    : 'application/octet-stream'),
         }
       }
       if (item.runs && item.runs.length > 0) {
@@ -2433,6 +2704,93 @@ export class CoreService {
     return { dryRun: false, preview, result }
   }
 
+  agentBacklinks(agent: AgentConfig, noteId: string) {
+    this.requireVisibleNote(agent, noteId, 'note.backlinks')
+    return computeBacklinks(this.lib.items, noteId, { secret: this.store.secret, agent })
+  }
+
+  agentListTemplates(agent: AgentConfig) {
+    if (!agent.permissions.read) this.deny(agent, 'template.list', 'system', '', 403, 'FORBIDDEN', '無權讀取範本')
+    return this.store.templates.map((t) => ({
+      id: t.id,
+      name: t.name,
+      description: t.description,
+      scope: t.scope,
+      tags: t.tags || [],
+      blockCount: t.blocks.length,
+      createdAt: t.createdAt,
+    }))
+  }
+
+  agentApplyTemplate(
+    agent: AgentConfig,
+    templateId: string,
+    opts: { parent?: string; targetNoteId?: string } = {},
+  ) {
+    if (!agent.permissions.createNote) {
+      this.deny(agent, 'template.apply', 'note', templateId, 403, 'FORBIDDEN', '無權建立筆記')
+    }
+    const tpl = this.store.templates.find((t) => t.id === templateId)
+    if (!tpl) throw new CoreError(404, 'NOT_FOUND', '找不到指定範本')
+    const now = new Date()
+    const expanded = this.instantiateTemplateBlocks(tpl.blocks, now, actorOf(agent))
+    if (opts.targetNoteId) {
+      const target = this.requireVisibleNote(agent, opts.targetNoteId, 'template.apply')
+      this.assertCanEditNote(agent, target, 'template.apply')
+      const nextItems = change(
+        this.lib.items,
+        target.id,
+        { blocks: normalize([...target.blocks, ...expanded]) },
+        actorOf(agent),
+      )
+      const nextLib = { ...this.lib, items: nextItems }
+      this.store.save(nextLib, { actor: actorOf(agent), summary: `套用範本「${tpl.name}」` })
+      this.lib = nextLib
+      return projectNoteForAgent(this.store.secret, agent, this.lib.items, this.lib.items.find((x) => x.id === target.id)!)
+    }
+    const parentId = opts.parent || (agent.allowedFolders[0] || '')
+    if (parentId) this.requireVisibleNote(agent, parentId, 'template.apply', { allowFolder: true })
+    const created = entry(parentId, false, expandTemplateTokens(tpl.titleTemplate || tpl.name, now), actorOf(agent))
+    created.tags = [...(tpl.tags || [])]
+    created.blocks = expanded
+    const nextLib = { ...this.lib, items: [...this.lib.items, created] }
+    this.store.save(nextLib, { actor: actorOf(agent), summary: `由範本「${tpl.name}」建立筆記` })
+    this.lib = nextLib
+    return projectNoteForAgent(this.store.secret, agent, this.lib.items, created)
+  }
+
+  agentListSavedSearches(agent: AgentConfig) {
+    if (!agent.permissions.read) this.deny(agent, 'saved_search.list', 'search', '', 403, 'FORBIDDEN', '無權讀取已儲存搜尋')
+    return structuredClone(this.store.savedSearches)
+  }
+
+  agentMergeTags(agent: AgentConfig, fromTag: string, toTag: string) {
+    if (!agent.permissions.manageTags) {
+      this.deny(agent, 'tag.merge', 'tag', fromTag, 403, 'FORBIDDEN', '無權管理標籤')
+    }
+    const from = fromTag.trim()
+    const to = toTag.trim()
+    if (!from || !to) throw new CoreError(422, 'INVALID_ARGUMENT', '標籤名稱不可為空')
+    let affected = 0
+    const nextItems = this.lib.items.map((n) => {
+      if (n.folder || n.deletedAt || !matchesHierarchyTag(n.tags, from)) return n
+      if (!canAgentSeeEntry(agent, this.lib.items, n) || n.locked) return n
+      affected++
+      const nextTags = [
+        ...new Set(
+          n.tags.map((t) =>
+            t === from ? to : t.startsWith(from + '/') ? to + t.slice(from.length) : t,
+          ),
+        ),
+      ]
+      return { ...n, tags: nextTags, updated: Date.now(), updatedBy: agent.name, revision: uid() }
+    })
+    const nextLib = { ...this.lib, items: nextItems }
+    this.store.save(nextLib, { actor: actorOf(agent), summary: `合併標籤 ${from} → ${to}` })
+    this.lib = nextLib
+    return { from, to, affected }
+  }
+
   // =========================================================================
   // OpenAPI 3.1 Specification
   // =========================================================================
@@ -2442,7 +2800,7 @@ export class CoreService {
       openapi: '3.1.0',
       info: {
         title: 'My EHome Local Core API',
-        version: '0.3.0',
+        version: '0.4.0',
         description:
           'Local-first, agent-friendly 個人多媒體筆記應用程式本機 REST API。所有端點僅監聽回環位址 (127.0.0.1)，並透過獨立 Bearer Token 執行細粒度隱私與權限投影。',
       },
@@ -2497,6 +2855,11 @@ export class CoreService {
         '/batches/{id}/undo': { post: { summary: '復原操作群組並保留後續未衝突修改' } },
         '/exports': { post: { summary: '依 Agent 授權投影匯出 Markdown、JSON 或 ZIP（不含未授權私密原文與私密附件）' } },
         '/imports': { post: { summary: '預覽或匯入 Markdown、JSON 或 ZIP（支援 dry_run、keep_both、skip、overwrite）' } },
+        '/notes/{id}/backlinks': { get: { summary: '取得指向此筆記的授權可見反向連結（含連結、嵌入與關聯屬性）' } },
+        '/templates': { get: { summary: '列出共用範本' } },
+        '/templates/{id}/apply': { post: { summary: '套用範本並展開日期時間標記' } },
+        '/saved-searches': { get: { summary: '列出已儲存複合搜尋條件' } },
+        '/tags/merge': { post: { summary: '合併階層標籤與後代標籤' } },
       },
     }
   }

@@ -47,7 +47,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         if (
           next !== undefined &&
           !next.startsWith('--') &&
-          !['json', 'help', 'stdin', 'private', 'archived', 'include-trash', 'dry-run'].includes(key)
+          !['json', 'help', 'stdin', 'private', 'archived', 'include-trash', 'dry-run', 'unchecked'].includes(key)
         ) {
           flags[key] = next
           i++
@@ -213,6 +213,8 @@ async function run() {
           filter: {
             ...(typeof flags.folder === 'string' ? { folderId: flags.folder } : {}),
             ...(typeof flags.tag === 'string' ? { tag: flags.tag } : {}),
+            ...(typeof flags.type === 'string' ? { blockType: flags.type } : {}),
+            ...(flags.unchecked ? { hasUnchecked: true } : {}),
             ...(flags.archived ? { archived: true } : {}),
             ...(flags['include-trash'] ? { includeTrash: true } : {}),
           },
@@ -249,6 +251,10 @@ async function run() {
         })
       } else if (sub === 'delete') {
         res = await apiRequest(baseUrl, token, 'DELETE', `/api/v1/tags/${encodeURIComponent(positionals[2] || '')}`)
+      } else if (sub === 'merge') {
+        res = await apiRequest(baseUrl, token, 'POST', '/api/v1/tags/merge', {
+          body: { from: positionals[2] || '', to: positionals[3] || '' },
+        })
       } else {
         printHelp('tag')
         process.exit(2)
@@ -301,6 +307,9 @@ async function run() {
       } else if (sub === 'delete') {
         const id = positionals[2] || ''
         res = await apiRequest(baseUrl, token, 'DELETE', `/api/v1/notes/${encodeURIComponent(id)}`, { headers })
+      } else if (sub === 'backlinks') {
+        const id = positionals[2] || ''
+        res = await apiRequest(baseUrl, token, 'GET', `/api/v1/notes/${encodeURIComponent(id)}/backlinks`)
       } else {
         printHelp('note')
         process.exit(2)

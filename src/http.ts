@@ -4,10 +4,12 @@ import { CoreError, CoreService } from './core.ts'
 import type {
   BatchMode,
   BatchOperation,
+  CompoundSearchFilter,
   CreateAgentInput,
   ExportFormat,
   ImportConflictPolicy,
   Library,
+  QuickNoteDraft,
   SyncConfig,
   SyncConflictResolution,
   SyncInitialMode,
@@ -138,7 +140,7 @@ export async function startCoreHttpServer(
       const baseUrl = `http://${host}:${actualPort}`
 
       if (method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.3.0' })
+        return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.4.0' })
       }
 
       if (method === 'GET' && path === '/api/v1/openapi.json') {
@@ -325,6 +327,76 @@ export async function startCoreHttpServer(
             200,
             core.userApplyImport(fmt, buf, policy, body.filename ? String(body.filename) : undefined),
           )
+        }
+        // Phase 4 Internal: Compound Search, Saved Searches, Templates, Backlinks, Tags, Quick Note
+        if (method === 'POST' && sub === '/search/compound') {
+          const body = await readJsonBody(req)
+          return sendJson(
+            res,
+            200,
+            core.userCompoundSearch(String(body.query || ''), (body.filter || {}) as CompoundSearchFilter),
+          )
+        }
+        if (method === 'GET' && sub === '/saved-searches') {
+          return sendJson(res, 200, core.userSavedSearchesList())
+        }
+        if (method === 'POST' && sub === '/saved-searches') {
+          const body = await readJsonBody(req)
+          return sendJson(
+            res,
+            201,
+            core.userSavedSearchesSave({
+              name: String(body.name || ''),
+              query: String(body.query || ''),
+              filter: (body.filter || {}) as CompoundSearchFilter,
+            }),
+          )
+        }
+        m = sub.match(/^\/saved-searches\/([^/]+)$/)
+        if (method === 'DELETE' && m) {
+          core.userSavedSearchesDelete(decodeURIComponent(m[1]))
+          return sendJson(res, 200, { ok: true })
+        }
+        if (method === 'GET' && sub === '/templates') {
+          return sendJson(res, 200, core.userTemplatesList())
+        }
+        if (method === 'POST' && sub === '/templates') {
+          const body = await readJsonBody(req)
+          return sendJson(res, 201, core.userTemplatesCreate(body as never))
+        }
+        m = sub.match(/^\/templates\/([^/]+)$/)
+        if (method === 'DELETE' && m) {
+          core.userTemplatesDelete(decodeURIComponent(m[1]))
+          return sendJson(res, 200, { ok: true })
+        }
+        m = sub.match(/^\/templates\/([^/]+)\/apply$/)
+        if (method === 'POST' && m) {
+          const body = await readJsonBody(req)
+          return sendJson(res, 200, core.userTemplatesApply(decodeURIComponent(m[1]), body as never))
+        }
+        m = sub.match(/^\/notes\/([^/]+)\/backlinks$/)
+        if (method === 'GET' && m) {
+          return sendJson(res, 200, core.userBacklinks(decodeURIComponent(m[1])))
+        }
+        if (method === 'POST' && sub === '/tags/merge') {
+          const body = await readJsonBody(req)
+          return sendJson(res, 200, core.userMergeTags(String(body.from || ''), String(body.to || '')))
+        }
+        if (method === 'GET' && sub === '/quick-draft') {
+          return sendJson(res, 200, core.userQuickDraftLoad())
+        }
+        if (method === 'PUT' && sub === '/quick-draft') {
+          const body = (await readJsonBody(req)) as unknown as QuickNoteDraft
+          core.userQuickDraftSave(body)
+          return sendJson(res, 200, { ok: true })
+        }
+        if (method === 'DELETE' && sub === '/quick-draft') {
+          core.userQuickDraftClear()
+          return sendJson(res, 200, { ok: true })
+        }
+        if (method === 'POST' && sub === '/quick-commit') {
+          const body = (await readJsonBody(req)) as unknown as QuickNoteDraft
+          return sendJson(res, 201, core.userQuickCommit(body))
         }
         if (method === 'POST' && sub === '/shutdown') {
           sendJson(res, 200, { ok: true })
@@ -603,6 +675,27 @@ export async function startCoreHttpServer(
           filename: body.filename ? String(body.filename) : undefined,
         })
         return sendJson(res, out.dryRun ? 200 : 201, out)
+      }
+
+      // Phase 4: Backlinks, Templates, Saved Searches, Tag Merge
+      m = sub.match(/^\/notes\/([^/]+)\/backlinks$/)
+      if (m && method === 'GET') {
+        return sendJson(res, 200, { items: core.agentBacklinks(agent, decodeURIComponent(m[1])) })
+      }
+      if (method === 'GET' && sub === '/templates') {
+        return sendJson(res, 200, { items: core.agentListTemplates(agent) })
+      }
+      m = sub.match(/^\/templates\/([^/]+)\/apply$/)
+      if (m && method === 'POST') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 201, core.agentApplyTemplate(agent, decodeURIComponent(m[1]), body as never))
+      }
+      if (method === 'GET' && sub === '/saved-searches') {
+        return sendJson(res, 200, { items: core.agentListSavedSearches(agent) })
+      }
+      if (method === 'POST' && sub === '/tags/merge') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, core.agentMergeTags(agent, String(body.from || ''), String(body.to || '')))
       }
 
       throw new CoreError(404, 'NOT_FOUND', '找不到指定的 API 端點')

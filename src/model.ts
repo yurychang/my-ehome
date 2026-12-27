@@ -12,8 +12,15 @@ export const types = {
   url: '網址',
   table: '表格',
   link: '筆記連結',
+  embed: '同步嵌入',
   image: '圖片',
+  audio: '音訊',
+  video: '影片',
+  pdf: 'PDF 預覽',
   file: '附件',
+  date: '日期',
+  location: '地點',
+  columns: '多欄',
 }
 export type Kind = keyof typeof types
 export type Mark = 'b' | 'i' | 'u' | 's'
@@ -23,8 +30,76 @@ export type Run = {
   marks?: Mark[]
 }
 export type Asset = { hash: string; name: string; mime: string; size?: number }
-export type AssetMeta = { hash: string; name: string; mime: string; size: number }
+export type AssetMeta = {
+  hash: string
+  name: string
+  mime: string
+  size: number
+  ocrText?: string
+  transcript?: string
+}
 export type TombstoneRecord = { id: string; deletedAt: number; purgedAt: number; revision: string }
+
+export type ImageMeta = {
+  rotate?: 0 | 90 | 180 | 270
+  crop?: { x: number; y: number; w: number; h: number }
+  width?: number
+  align?: 'left' | 'center' | 'right'
+  caption?: string
+  sideBySide?: boolean
+}
+
+export type TableColumnType = 'text' | 'number' | 'boolean' | 'select' | 'date'
+export type TableColumnSpec = {
+  name: string
+  type: TableColumnType
+  options?: string[]
+}
+export type TableMeta = {
+  columns?: TableColumnSpec[]
+  sortCol?: number
+  sortDir?: 'asc' | 'desc'
+  filterQuery?: string
+  filterCol?: number
+}
+
+export type LocationMeta = {
+  name: string
+  address?: string
+  lat?: number
+  lng?: number
+  url?: string
+}
+
+export type PropertyType =
+  | 'text'
+  | 'number'
+  | 'boolean'
+  | 'select'
+  | 'multi_select'
+  | 'datetime'
+  | 'url'
+  | 'location'
+  | 'asset'
+  | 'relation'
+  | 'json'
+
+export type TypedPropertyValue = {
+  type: PropertyType
+  value: unknown
+  options?: string[]
+}
+
+export type PageMeta = {
+  icon?: string
+  cover?: { type: 'color' | 'asset'; value: string } | null
+  showToc?: boolean
+  fullWidth?: boolean
+  font?: 'sans' | 'serif' | 'mono'
+  fontSize?: 'sm' | 'md' | 'lg'
+  showProperties?: boolean
+}
+
 export type Block = {
   id: string
   type: Kind
@@ -35,8 +110,17 @@ export type Block = {
   checked?: boolean
   cells?: string[][]
   privateCells?: Record<string, string>
+  tableMeta?: TableMeta
   asset?: Asset
+  imageMeta?: ImageMeta
+  ocrText?: string
+  transcript?: string
+  ocrSourceHash?: string
+  dateValue?: string
+  location?: LocationMeta
   target?: string
+  targetBlockId?: string
+  columns?: Block[][]
   private?: boolean
   updatedBy?: string
   updatedAt?: number
@@ -61,6 +145,8 @@ export type Entry = {
   createdBy?: string
   updatedBy?: string
   properties?: Record<string, string>
+  typedProperties?: Record<string, TypedPropertyValue>
+  pageMeta?: PageMeta
   revision: string
   parentRevisions?: string[]
   blocks: Block[]
@@ -75,9 +161,74 @@ export type Prefs = {
   recent: string[]
   collapsed: string[]
   width: number
+  // Phase 4 local-only personalization & multi-view state
+  homeNoteId?: string
+  fixedToolbar?: boolean
+  openTabs?: string[]
+  splitNoteId?: string
+  fontFamily?: 'sans' | 'serif' | 'mono'
+  fontSize?: 'sm' | 'md' | 'lg'
 }
 export type Library = { items: Entry[]; prefs: Prefs }
-export type Hit = { id: string; block: string; snippet: string; hasPrivate?: boolean }
+export type Hit = { id: string; block: string; snippet: string; hasPrivate?: boolean; matchSource?: string }
+
+export type TemplateItem = {
+  id: string
+  name: string
+  description?: string
+  scope: 'note' | 'blocks'
+  titleTemplate?: string
+  tags?: string[]
+  typedProperties?: Record<string, TypedPropertyValue>
+  blocks: Block[]
+  createdAt: number
+  updatedAt: number
+}
+
+export type CompoundSearchFilter = {
+  folderId?: string
+  tag?: string
+  blockType?: Kind
+  property?: { key: string; value?: string; op?: 'eq' | 'contains' | 'exists' }
+  createdBy?: string
+  dateFrom?: number
+  dateTo?: number
+  archived?: boolean
+  locked?: boolean
+  pinned?: boolean
+  fav?: boolean
+  includeTrash?: boolean
+  linkedTo?: string
+  hasUnchecked?: boolean
+  tableFilter?: { query: string; column?: number }
+}
+
+export type SavedSearch = {
+  id: string
+  name: string
+  query: string
+  filter: CompoundSearchFilter
+  createdAt: number
+}
+
+export type BacklinkItem = {
+  sourceNoteId: string
+  sourceTitle: string
+  blockId: string
+  kind: 'link' | 'embed' | 'relation'
+  snippet: string
+}
+
+export type QuickNoteDraft = {
+  text: string
+  title?: string
+  folderId: string
+  tags: string[]
+  mode: 'new' | 'append'
+  targetNoteId: string
+  assets: Array<{ kind: 'image' | 'audio' | 'video' | 'pdf' | 'file'; asset: Asset }>
+  updatedAt: number
+}
 
 export type Actor = {
   type: 'user' | 'agent'
@@ -316,6 +467,12 @@ export const defaults: Prefs = {
   recent: [],
   collapsed: [],
   width: 222,
+  homeNoteId: '',
+  fixedToolbar: false,
+  openTabs: [],
+  splitNoteId: '',
+  fontFamily: 'sans',
+  fontSize: 'md',
 }
 
 export function block(type: Kind = 'p', text = ''): Block {
@@ -328,10 +485,25 @@ export function block(type: Kind = 'p', text = ''): Block {
     ...(type === 'table'
       ? {
           cells: [
-            ['', ''],
+            ['項目', '說明'],
             ['', ''],
           ],
+          tableMeta: {
+            columns: [
+              { name: '項目', type: 'text' },
+              { name: '說明', type: 'text' },
+            ],
+          },
         }
+      : {}),
+    ...(type === 'date'
+      ? { dateValue: new Date().toISOString().slice(0, 10) }
+      : {}),
+    ...(type === 'location'
+      ? { location: { name: text || '', address: '' } }
+      : {}),
+    ...(type === 'columns'
+      ? { columns: [[block('p', '')], [block('p', '')]] }
       : {}),
   }
 }
@@ -549,13 +721,89 @@ export function reorder(bs: Block[], from: number, to: number) {
 }
 
 export function searchable(n: Entry) {
+  const flattenBlockText = (b: Block): string => {
+    const parts: Array<string | undefined> = [
+      b.text,
+      b.asset?.name,
+      b.imageMeta?.caption,
+      b.ocrText,
+      b.transcript,
+      b.dateValue,
+      b.location?.name,
+      b.location?.address,
+      b.cells?.flat().join(' '),
+    ]
+    if (b.columns) {
+      for (const col of b.columns) {
+        for (const sub of col) parts.push(flattenBlockText(sub))
+      }
+    }
+    return parts.filter(Boolean).join(' ')
+  }
+  const propStrings = [
+    ...Object.entries(n.properties || {}).map(([k, v]) => `${k} ${v}`),
+    ...Object.entries(n.typedProperties || {}).map(([k, v]) => `${k} ${typeof v.value === 'string' ? v.value : JSON.stringify(v.value ?? '')}`),
+  ]
   return [
-    { block: '', text: [n.title, ...n.tags].join(' ') },
+    { block: '', text: [n.title, ...n.tags, ...propStrings].join(' ') },
     ...n.blocks.map((b) => ({
       block: b.id,
-      text: [b.text, b.asset?.name, b.cells?.flat().join(' ')].filter(Boolean).join(' '),
+      text: flattenBlockText(b),
     })),
   ]
+}
+
+export function filterTableRows(
+  b: Block,
+  query: string,
+  column?: number,
+  allowPrivate = true,
+): { matchedRows: number[]; hasPrivateMatch: boolean } {
+  if (b.type !== 'table' || !b.cells || b.cells.length <= 1) {
+    return { matchedRows: [], hasPrivateMatch: false }
+  }
+  if (b.private && !allowPrivate) {
+    return { matchedRows: [], hasPrivateMatch: false }
+  }
+  const q = query.trim().toLowerCase()
+  const matchedRows: number[] = []
+  let hasPrivateMatch = false
+
+  for (let r = 1; r < b.cells.length; r++) {
+    const row = b.cells[r]
+    let rowMatches = false
+    for (let c = 0; c < row.length; c++) {
+      if (column !== undefined && c !== column) continue
+      const isPrivCell = Boolean(b.private || b.privateCells?.[`${r}:${c}`])
+      if (isPrivCell && !allowPrivate) continue
+      if (!q || row[c].toLowerCase().includes(q)) {
+        rowMatches = true
+        if (isPrivCell) hasPrivateMatch = true
+      }
+    }
+    if (rowMatches) matchedRows.push(r)
+  }
+  return { matchedRows, hasPrivateMatch }
+}
+
+export type ResolvedUserEmbed =
+  | { status: 'deleted' }
+  | { status: 'ok'; sourceNote: Entry; blocks: Block[] }
+
+export function resolveEmbedForUser(
+  items: Entry[],
+  targetNoteId: string | undefined,
+  targetBlockId?: string,
+): ResolvedUserEmbed {
+  if (!targetNoteId) return { status: 'deleted' }
+  const src = items.find((x) => x.id === targetNoteId && !x.deletedAt)
+  if (!src) return { status: 'deleted' }
+  if (targetBlockId) {
+    const blk = src.blocks.find((b) => b.id === targetBlockId)
+    if (!blk) return { status: 'deleted' }
+    return { status: 'ok', sourceNote: src, blocks: [blk] }
+  }
+  return { status: 'ok', sourceNote: src, blocks: src.blocks }
 }
 
 export type CreateAgentInput = {
@@ -797,6 +1045,36 @@ export type Bridge = {
     format: ExportFormat,
     policy: ImportConflictPolicy,
   ) => Promise<{ result: ImportResult; library: Library }>
+  // Phase 4 IPC: Compound Search, Saved Searches, Templates, Backlinks, Tags, Quick Note, Multi-Window
+  compoundSearch: (query: string, filter?: CompoundSearchFilter) => Promise<Hit[]>
+  savedSearchesList: () => Promise<SavedSearch[]>
+  savedSearchesSave: (input: { name: string; query: string; filter: CompoundSearchFilter }) => Promise<SavedSearch>
+  savedSearchesDelete: (id: string) => Promise<void>
+  templatesList: () => Promise<TemplateItem[]>
+  templatesCreate: (input: {
+    name: string
+    description?: string
+    scope: 'note' | 'blocks'
+    noteId?: string
+    blockIds?: string[]
+    titleTemplate?: string
+    tags?: string[]
+    blocks?: Block[]
+  }) => Promise<TemplateItem>
+  templatesDelete: (id: string) => Promise<void>
+  templatesApply: (
+    id: string,
+    opts?: { parent?: string; targetNoteId?: string },
+  ) => Promise<{ entry: Entry; library: Library }>
+  backlinks: (noteId: string) => Promise<BacklinkItem[]>
+  tagsMerge: (fromTag: string, toTag: string) => Promise<Library>
+  tagsRename: (fromTag: string, toTag: string) => Promise<Library>
+  quickDraftLoad: () => Promise<QuickNoteDraft | null>
+  quickDraftSave: (draft: QuickNoteDraft) => Promise<void>
+  quickDraftClear: () => Promise<void>
+  quickCommit: (draft: QuickNoteDraft) => Promise<{ entry: Entry; library: Library }>
+  openNoteWindow: (noteId: string) => Promise<void>
+  openQuickWindow: () => Promise<void>
 }
 
 declare global {

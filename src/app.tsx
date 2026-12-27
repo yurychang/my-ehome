@@ -49,6 +49,12 @@ import {
   AlertTriangle,
   HardDriveDownload,
   Download,
+  Zap,
+  Columns2,
+  ExternalLink,
+  LayoutTemplate,
+  Link2,
+  SlidersHorizontal,
 } from 'lucide-react'
 import {
   defaults,
@@ -65,6 +71,7 @@ import {
   type AgentPermissions,
   type AgentSummary,
   type AuditEntry,
+  type BacklinkItem,
   type BatchRecord,
   type Entry,
   type ExternalIssue,
@@ -75,13 +82,22 @@ import {
   type RecoveryPoint,
   type RevisionRecord,
   type RoleTemplate,
+  type SavedSearch,
   type ServiceInfo,
   type SyncConfigSummary,
   type SyncConflict,
   type SyncStatus,
+  type TemplateItem,
 } from './model'
 import { Editor } from './editor'
 import { SyncTab, ExchangeTab } from './sync-ui'
+import {
+  CompoundSearchBox,
+  PageStyleControls,
+  PropertiesSection,
+  QuickNotePane,
+  TemplatesDialog,
+} from './p4-ui'
 import './app.css'
 
 const home = window.home,
@@ -119,7 +135,7 @@ function themeColor(hex: string, dark: boolean) {
   return 'rgb(' + rgb.map(Math.round).join(',') + ')'
 }
 
-function App({ initial }: { initial: Library }) {
+function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId?: string }) {
   const [lib, setLib] = useState(initial),
     latest = useRef(initial)
   const [status, setStatus] = useState('已儲存'),
@@ -129,7 +145,7 @@ function App({ initial }: { initial: Library }) {
       'general' | 'sync' | 'exchange' | 'agents' | 'audit' | 'service'
     >('general'),
     [panel, show] = useState(''),
-    [sidebar, side] = useState(true)
+    [sidebar, side] = useState(!standaloneNoteId)
   const [query, querySet] = useState(''),
     [hits, results] = useState<Hit[]>([]),
     [input, type] = useState('')
@@ -159,6 +175,15 @@ function App({ initial }: { initial: Library }) {
   const [externalIssues, setExternalIssues] = useState<ExternalIssue[]>([])
   const knownLibVersion = useRef(0)
 
+  // Phase 4 state
+  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([])
+  const [templates, setTemplates] = useState<TemplateItem[]>([])
+  const [backlinks, setBacklinks] = useState<BacklinkItem[]>([])
+  const [showPageStyle, setShowPageStyle] = useState(false)
+  const [mergeFromTag, setMergeFromTag] = useState('')
+  const [mergeToTag, setMergeToTag] = useState('')
+  const [standaloneCurrent, setStandaloneCurrent] = useState(standaloneNoteId || '')
+
   const drag = useRef(''),
     timer = useRef(0),
     writing = useRef<Promise<void> | null>(null),
@@ -173,9 +198,12 @@ function App({ initial }: { initial: Library }) {
     dead = items.filter((x) => x.deletedAt)
 
   const get = (id: string) => live.find((n) => n.id === id)
-  const n = get(p.current),
+  const activeId = standaloneNoteId ? standaloneCurrent || standaloneNoteId : p.current
+  const n = get(activeId),
+    splitNote = p.splitNoteId ? get(p.splitNoteId) : undefined,
     target = get(subject),
     ctx = get(menu?.id || '')
+  const openTabs = (p.openTabs || []).filter((id) => Boolean(get(id)))
   const dark = p.mode === 'system' ? systemDark : p.mode === 'dark'
   const tags = [...new Set(live.flatMap((x) => x.tags))].sort()
   const children = (id: string) => sorted(activeLive.filter((x) => x.parent === id))
@@ -281,7 +309,7 @@ function App({ initial }: { initial: Library }) {
 
   async function refreshAdminData() {
     try {
-      const [ag, au, bt, nt, sv, ss, sc, cf, rp, ei] = await Promise.all([
+      const [ag, au, bt, nt, sv, ss, sc, cf, rp, ei, ssr, tpl] = await Promise.all([
         home.agentsList(),
         home.auditList(100),
         home.batchesList(),
@@ -292,6 +320,8 @@ function App({ initial }: { initial: Library }) {
         home.syncConflicts(),
         home.syncRecoveryPoints(),
         home.externalIssues(),
+        home.savedSearchesList(),
+        home.templatesList(),
       ])
       setAgents(ag)
       setAuditLogs(au)
@@ -303,6 +333,8 @@ function App({ initial }: { initial: Library }) {
       setSyncConflicts(cf)
       setRecoveryPoints(rp)
       setExternalIssues(ei)
+      setSavedSearches(ssr)
+      setTemplates(tpl)
       if (ss.libraryVersion) knownLibVersion.current = ss.libraryVersion
     } catch {
       // ignore when core is stopped
@@ -326,11 +358,20 @@ function App({ initial }: { initial: Library }) {
       return
     }
     const pr = latest.current.prefs
+    if (standaloneNoteId) {
+      setStandaloneCurrent(id)
+      return
+    }
+    const existingTabs = (pr.openTabs || []).filter((tid) => all.some((x) => x.id === tid && !x.deletedAt))
+    const nextTabs = existingTabs.includes(id)
+      ? existingTabs
+      : [...existingTabs, id].slice(-8)
     commit({
       items: all,
       prefs: {
         ...pr,
         current: id,
+        openTabs: nextTabs,
         recent: [id, ...pr.recent.filter((i) => i !== id)].slice(0, 25),
         collapsed: pr.collapsed.filter((k) => !path(a).some((x) => x.id === k && k !== id)),
         hideDone: bid ? false : pr.hideDone,
@@ -491,31 +532,25 @@ function App({ initial }: { initial: Library }) {
 
   useEffect(() => {
     if (dialog !== '搜尋') return
-    let cancel = false
-    results([])
-    flush()
-      .then(() => home.search(query.trim()))
-      .then((r) => {
-        if (!cancel) results(r)
-      })
-      .catch(() => {
-        if (!cancel) results([])
-      })
-    return () => {
-      cancel = true
-    }
-  }, [query, dialog])
+    void flush().catch(() => {})
+  }, [dialog])
 
   useEffect(() => {
     if (panel !== '資訊' || !n) return
     let cancel = false
     flush()
-      .then(() => home.revisions(n.id))
-      .then((r) => {
-        if (!cancel) setRevisions(r)
+      .then(() => Promise.all([home.revisions(n.id), home.backlinks(n.id)]))
+      .then(([r, bl]) => {
+        if (!cancel) {
+          setRevisions(r)
+          setBacklinks(bl)
+        }
       })
       .catch(() => {
-        if (!cancel) setRevisions([])
+        if (!cancel) {
+          setRevisions([])
+          setBacklinks([])
+        }
       })
     return () => {
       cancel = true
@@ -889,8 +924,43 @@ function App({ initial }: { initial: Library }) {
               <Bell />
             </button>
           )}
+          <button
+            title="快速記事（保留草稿，Ctrl+Enter 儲存）"
+            onClick={() => open('快速記事')}
+          >
+            <Zap />
+          </button>
+          <button
+            title="範本"
+            onClick={() => {
+              open('範本')
+              void refreshAdminData()
+            }}
+          >
+            <LayoutTemplate />
+          </button>
           {n && (
             <>
+              <button
+                className={splitNote ? 'active' : ''}
+                title={splitNote ? '關閉左右分割' : '左右分割檢視'}
+                onClick={() => {
+                  if (splitNote) {
+                    prefs({ splitNoteId: '' })
+                  } else {
+                    const other = live.find((x) => !x.folder && x.id !== n.id)
+                    prefs({ splitNoteId: other ? other.id : n.id })
+                  }
+                }}
+              >
+                <Columns2 />
+              </button>
+              <button
+                title="於獨立視窗開啟此筆記"
+                onClick={() => void home.openNoteWindow(n.id)}
+              >
+                <ExternalLink />
+              </button>
               <button
                 className={n.fav ? 'gold' : ''}
                 title={n.fav ? '取消最愛' : '加入最愛'}
@@ -907,6 +977,38 @@ function App({ initial }: { initial: Library }) {
             </>
           )}
         </header>
+        {!standaloneNoteId && openTabs.length > 1 && (
+          <div className="tabsBar" role="tablist" aria-label="開啟的分頁">
+            {openTabs.map((tid) => {
+              const tabNote = get(tid)
+              if (!tabNote) return null
+              return (
+                <div
+                  key={tid}
+                  className={'tabChip' + (tid === n?.id ? ' active' : '')}
+                  role="tab"
+                  aria-selected={tid === n?.id}
+                >
+                  <button className="tabLabel" onClick={() => go(tid)}>
+                    {tabNote.pageMeta?.icon ? `${tabNote.pageMeta.icon} ` : ''}
+                    {label(tabNote, privacyMode)}
+                  </button>
+                  <button
+                    className="tabClose"
+                    title="關閉分頁"
+                    onClick={() => {
+                      const nextTabs = openTabs.filter((x) => x !== tid)
+                      const nextCurrent = tid === n?.id ? nextTabs.at(-1) || '' : p.current
+                      prefs({ openTabs: nextTabs, current: nextCurrent })
+                    }}
+                  >
+                    <X />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
         {(warning || status === '寫入失敗') && (
           <div className="alert">
             {status === '寫入失敗' ? (
@@ -932,69 +1034,165 @@ function App({ initial }: { initial: Library }) {
           </div>
         )}
         {n ? (
-          <main key={n.id}>
-            <article>
-              {privacyMode && n.private ? (
-                <div className="title maskedTitle">私密筆記（已遮蔽）</div>
-              ) : (
-                <input
-                  aria-label="筆記標題"
-                  className="title"
-                  placeholder="未命名筆記"
-                  value={n.title}
-                  onChange={(e) => patch(n.id, { title: e.target.value })}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                      let first = document.querySelector<HTMLElement>('.rich')
-                      if (!first) {
-                        patch(n.id, { blocks: [block(), ...n.blocks] })
-                        requestAnimationFrame(() =>
-                          document.querySelector<HTMLElement>('.rich')?.focus(),
-                        )
-                      } else first.focus()
-                    }
-                  }}
+          <div className={splitNote ? 'splitWorkspace' : 'singleWorkspace'}>
+            <main
+              key={n.id}
+              className={`font-${n.pageMeta?.font || p.fontFamily || 'sans'} size-${n.pageMeta?.fontSize || p.fontSize || 'md'}`}
+            >
+              {n.pageMeta?.cover && (
+                <div
+                  className="pageCover"
+                  style={{ background: n.pageMeta.cover.value }}
                 />
               )}
-              <div className="meta">
-                {n.tags.map((t) => (
-                  <button className="tag" key={t} onClick={() => show('#' + t)}>
-                    # {t}
+              <article className={n.pageMeta?.fullWidth ? 'fullWidth' : ''}>
+                {n.pageMeta?.icon && <div className="pageIcon">{n.pageMeta.icon}</div>}
+                {privacyMode && n.private ? (
+                  <div className="title maskedTitle">私密筆記（已遮蔽）</div>
+                ) : (
+                  <input
+                    aria-label="筆記標題"
+                    className="title"
+                    placeholder="未命名筆記"
+                    value={n.title}
+                    onChange={(e) => patch(n.id, { title: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        let first = document.querySelector<HTMLElement>('.rich')
+                        if (!first) {
+                          patch(n.id, { blocks: [block(), ...n.blocks] })
+                          requestAnimationFrame(() =>
+                            document.querySelector<HTMLElement>('.rich')?.focus(),
+                          )
+                        } else first.focus()
+                      }
+                    }}
+                  />
+                )}
+                <div className="meta">
+                  {n.tags.map((t) => (
+                    <button className="tag" key={t} onClick={() => show('#' + t)}>
+                      # {t}
+                    </button>
+                  ))}
+                  <button onClick={() => open('標籤')}>
+                    <Tag />
+                    {n.tags.length ? '編輯標籤' : '加入標籤'}
+                  </button>
+                  <button
+                    className={showPageStyle ? 'active' : ''}
+                    onClick={() => setShowPageStyle((v) => !v)}
+                  >
+                    <SlidersHorizontal />
+                    頁面樣式
+                  </button>
+                </div>
+                {showPageStyle && (
+                  <PageStyleControls
+                    meta={n.pageMeta}
+                    onChange={(nextMeta) => patch(n.id, { pageMeta: nextMeta })}
+                  />
+                )}
+                {n.pageMeta?.showProperties && (
+                  <PropertiesSection
+                    note={n}
+                    items={items}
+                    onUpdate={(typedProperties) => patch(n.id, { typedProperties })}
+                  />
+                )}
+                {n.pageMeta?.showToc && (
+                  <div className="tocBox">
+                    <strong>目錄</strong>
+                    {n.blocks
+                      .filter((b) => ['h1', 'h2', 'h3'].includes(b.type) && b.text.trim())
+                      .map((hb) => (
+                        <button
+                          key={hb.id}
+                          className={`toc-${hb.type}`}
+                          onClick={() =>
+                            document.getElementById('b' + hb.id)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                          }
+                        >
+                          {displayBlockText(hb, privacyMode)}
+                        </button>
+                      ))}
+                  </div>
+                )}
+                <Editor
+                  key={n.id}
+                  note={n}
+                  items={items}
+                  hide={p.hideDone}
+                  privacyMode={privacyMode}
+                  fixedToolbar={Boolean(p.fixedToolbar)}
+                  missingAssets={syncStatus?.missingAssets || []}
+                  onDownloadAsset={async (hash) => {
+                    try {
+                      await home.syncDownloadAsset(hash)
+                      await refreshAdminData()
+                    } catch (e) {
+                      warn(e instanceof Error ? e.message : '無法下載附件，請確認連線狀態。')
+                    }
+                  }}
+                  go={go}
+                  update={(id, blocks) => patch(id, { blocks })}
+                  busy={busy}
+                />
+                {children(n.id).map((x) => (
+                  <button className="childPage" key={x.id} onClick={() => go(x.id)}>
+                    <FileText />
+                    {label(x, privacyMode)}
+                    <ChevronRight />
                   </button>
                 ))}
-                <button onClick={() => open('標籤')}>
-                  <Tag />
-                  {n.tags.length ? '編輯標籤' : '加入標籤'}
-                </button>
-              </div>
-              <Editor
-                key={n.id}
-                note={n}
-                items={items}
-                hide={p.hideDone}
-                privacyMode={privacyMode}
-                missingAssets={syncStatus?.missingAssets || []}
-                onDownloadAsset={async (hash) => {
-                  try {
-                    await home.syncDownloadAsset(hash)
-                    await refreshAdminData()
-                  } catch (e) {
-                    warn(e instanceof Error ? e.message : '無法下載附件，請確認連線狀態。')
-                  }
-                }}
-                go={go}
-                update={(id, blocks) => patch(id, { blocks })}
-                busy={busy}
-              />
-              {children(n.id).map((x) => (
-                <button className="childPage" key={x.id} onClick={() => go(x.id)}>
-                  <FileText />
-                  {label(x, privacyMode)}
-                  <ChevronRight />
-                </button>
-              ))}
-            </article>
-          </main>
+              </article>
+            </main>
+            {splitNote && (
+              <section className="splitPane" aria-label="分割檢視視窗">
+                <div className="splitPaneHead">
+                  <select
+                    aria-label="右側分割筆記"
+                    value={splitNote.id}
+                    onChange={(e) => prefs({ splitNoteId: e.target.value })}
+                  >
+                    {live
+                      .filter((x) => !x.folder)
+                      .map((x) => (
+                        <option key={x.id} value={x.id}>
+                          {label(x, privacyMode)}
+                        </option>
+                      ))}
+                  </select>
+                  <button title="關閉分割視窗" onClick={() => prefs({ splitNoteId: '' })}>
+                    <X />
+                  </button>
+                </div>
+                <div className="splitPaneBody">
+                  <article>
+                    <input
+                      aria-label="分割筆記標題"
+                      className="title"
+                      placeholder="未命名筆記"
+                      value={splitNote.title}
+                      onChange={(e) => patch(splitNote.id, { title: e.target.value })}
+                    />
+                    <Editor
+                      key={'split-' + splitNote.id}
+                      note={splitNote}
+                      items={items}
+                      hide={p.hideDone}
+                      privacyMode={privacyMode}
+                      fixedToolbar={Boolean(p.fixedToolbar)}
+                      missingAssets={syncStatus?.missingAssets || []}
+                      go={(id) => prefs({ splitNoteId: id })}
+                      update={(id, blocks) => patch(id, { blocks })}
+                      busy={busy}
+                    />
+                  </article>
+                </div>
+              </section>
+            )}
+          </div>
         ) : (
           <div className="empty">
             <NotebookPen size={40} />
@@ -1041,6 +1239,15 @@ function App({ initial }: { initial: Library }) {
               <ArrowRightLeft />
               移動筆記
             </button>
+            <button
+              onClick={() => {
+                open('範本')
+                void refreshAdminData()
+              }}
+            >
+              <LayoutTemplate />
+              另存為範本
+            </button>
             {syncConfig && syncConfig.provider !== 'none' && (
               <button
                 onClick={async () => {
@@ -1056,6 +1263,31 @@ function App({ initial }: { initial: Library }) {
                 {syncConfig.pinnedOfflineIds?.includes(n.id) ? '取消離線常駐' : '設為離線常駐'}
               </button>
             )}
+          </div>
+          <div className="historyBox">
+            <h4>
+              <Link2 />
+              反向連結 ({backlinks.length})
+            </h4>
+            {!backlinks.length && <small>尚無其他筆記連結或嵌入本篇</small>}
+            {backlinks.map((bl) => (
+              <button
+                key={bl.sourceNoteId + bl.blockId + bl.kind}
+                className="backlinkBtn"
+                onClick={() => go(bl.sourceNoteId, bl.blockId)}
+              >
+                <strong>{bl.sourceTitle}</strong>
+                <small>{bl.snippet}</small>
+              </button>
+            ))}
+          </div>
+          <div className="historyBox">
+            <h4>自訂屬性</h4>
+            <PropertiesSection
+              note={n}
+              items={items}
+              onUpdate={(typedProperties) => patch(n.id, { typedProperties })}
+            />
           </div>
           <div className="historyBox">
             <h4>
@@ -1192,40 +1424,42 @@ function App({ initial }: { initial: Library }) {
               </button>
             </header>
             {dialog === '搜尋' && (
-              <>
-                <input
-                  placeholder="搜尋標題、內容、附件或標籤"
-                  autoFocus
-                  value={query}
-                  onChange={(e) => querySet(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && hits[0]) hit(hits[0])
-                  }}
-                />
-                <div className="results">
-                  {!hits.length && <p>找不到符合的筆記</p>}
-                  {hits
-                    .filter((h) => get(h.id) && (query || !h.block))
-                    .map((h) => {
-                      const matchedNote = get(h.id)!
-                      const maskedSnippet = privacyMode && (h.hasPrivate || matchedNote.private)
-                      return (
-                        <button key={h.id + h.block} onClick={() => hit(h)}>
-                          <strong>{label(matchedNote, privacyMode)}</strong>
-                          <small>
-                            {maskedSnippet
-                              ? '████████（私密內容已遮蔽）'
-                              : h.block
-                                ? h.snippet
-                                : path(matchedNote)
-                                    .map((x) => label(x, privacyMode))
-                                    .join(' / ')}
-                          </small>
-                        </button>
-                      )
-                    })}
-                </div>
-              </>
+              <CompoundSearchBox
+                items={items}
+                tags={tags}
+                privacyMode={privacyMode}
+                query={query}
+                setQuery={querySet}
+                hits={hits}
+                setHits={results}
+                savedSearches={savedSearches}
+                onSavedSearchesChange={setSavedSearches}
+                onHit={hit}
+                pathOf={path}
+                flush={flush}
+              />
+            )}
+            {dialog === '快速記事' && (
+              <QuickNotePane
+                items={items}
+                onCommitted={(nextLib, newId) => {
+                  replaceLibrary(nextLib)
+                  go(newId, '', nextLib.items)
+                }}
+                onClose={close}
+              />
+            )}
+            {dialog === '範本' && (
+              <TemplatesDialog
+                currentNote={n}
+                templates={templates}
+                onRefresh={refreshAdminData}
+                onLibraryChange={(nextLib, openId) => {
+                  replaceLibrary(nextLib)
+                  if (openId) go(openId, '', nextLib.items)
+                }}
+                onClose={close}
+              />
             )}
             {dialog === '設定' && (
               <>
@@ -1367,6 +1601,70 @@ function App({ initial }: { initial: Library }) {
                         <option value="0">永久保留</option>
                       </select>
                     </div>
+                    <div className="setting">
+                      <span>工具列模式（預設浮動工具列）</span>
+                      <label className="permCheck">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(p.fixedToolbar)}
+                          onChange={(e) => prefs({ fixedToolbar: e.target.checked })}
+                        />
+                        開啟固定工具列
+                      </label>
+                    </div>
+                    <div className="setting">
+                      <span>指定首頁筆記</span>
+                      <select
+                        aria-label="指定首頁筆記"
+                        value={p.homeNoteId || ''}
+                        onChange={(e) => prefs({ homeNoteId: e.target.value })}
+                      >
+                        <option value="">自動開啟上次筆記</option>
+                        {live
+                          .filter((x) => !x.folder)
+                          .map((x) => (
+                            <option key={x.id} value={x.id}>
+                              {label(x, privacyMode)}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    {tags.length > 0 && (
+                      <div className="setting">
+                        <span>合併階層標籤</span>
+                        <div className="row">
+                          <select
+                            aria-label="來源標籤"
+                            value={mergeFromTag}
+                            onChange={(e) => setMergeFromTag(e.target.value)}
+                          >
+                            <option value="">選擇來源標籤</option>
+                            {tags.map((t) => (
+                              <option key={t} value={t}>
+                                #{t}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            placeholder="目標標籤"
+                            value={mergeToTag}
+                            onChange={(e) => setMergeToTag(e.target.value)}
+                            style={{ maxWidth: 130 }}
+                          />
+                          <button
+                            disabled={!mergeFromTag || !mergeToTag.trim()}
+                            onClick={async () => {
+                              const nextLib = await home.tagsMerge(mergeFromTag, mergeToTag.trim())
+                              replaceLibrary(nextLib)
+                              setMergeFromTag('')
+                              setMergeToTag('')
+                            }}
+                          >
+                            合併
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <div className="setting">
                       <span>本機儲存</span>
                       <button onClick={() => busy(home.folder())}>
@@ -1769,9 +2067,25 @@ function App({ initial }: { initial: Library }) {
   )
 }
 
+const params = new URLSearchParams(location.search)
+const windowMode = params.get('mode')
+const standaloneNote = params.get('note') || undefined
+
 home
   .load()
-  .then((initial) => root.render(<App initial={initial} />))
+  .then((initial) => {
+    if (windowMode === 'quick') {
+      root.render(<QuickNotePane items={initial.items} standalone />)
+      return
+    }
+    const startLib =
+      !standaloneNote &&
+      initial.prefs.homeNoteId &&
+      initial.items.some((x) => x.id === initial.prefs.homeNoteId && !x.deletedAt)
+        ? { ...initial, prefs: { ...initial.prefs, current: initial.prefs.homeNoteId } }
+        : initial
+    root.render(<App initial={startLib} standaloneNoteId={standaloneNote} />)
+  })
   .catch(() =>
     root.render(
       <div className="empty">

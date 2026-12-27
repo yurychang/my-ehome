@@ -251,6 +251,33 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'get_backlinks',
+    description: '[唯讀] 查詢指向指定筆記的授權可見反向連結（含筆記連結、同步嵌入與關聯屬性）。',
+    inputSchema: {
+      type: 'object',
+      required: ['note_id'],
+      properties: { note_id: { type: 'string' } },
+    },
+  },
+  {
+    name: 'list_templates',
+    description: '[唯讀] 列出共用範本清單。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'apply_template',
+    description: '[寫入] 套用範本建立新筆記或追加至既有筆記，自動展開日期時間標記。',
+    inputSchema: {
+      type: 'object',
+      required: ['template_id'],
+      properties: {
+        template_id: { type: 'string' },
+        parent: { type: 'string' },
+        target_note_id: { type: 'string' },
+      },
+    },
+  },
 ]
 
 function argValue(flag: string): string | undefined {
@@ -454,6 +481,31 @@ async function callTool(name: string, args: Record<string, unknown>) {
         },
       })
       break
+    case 'get_backlinks':
+      res = await apiRequest(
+        baseUrl,
+        token,
+        'GET',
+        `/api/v1/notes/${encodeURIComponent(String(args.note_id))}/backlinks`,
+      )
+      break
+    case 'list_templates':
+      res = await apiRequest(baseUrl, token, 'GET', '/api/v1/templates')
+      break
+    case 'apply_template':
+      res = await apiRequest(
+        baseUrl,
+        token,
+        'POST',
+        `/api/v1/templates/${encodeURIComponent(String(args.template_id))}/apply`,
+        {
+          body: {
+            parent: args.parent,
+            targetNoteId: args.target_note_id,
+          },
+        },
+      )
+      break
     default:
       return {
         isError: true,
@@ -477,7 +529,7 @@ async function handleRequest(req: RpcRequest) {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {}, resources: {} },
-            serverInfo: { name: 'my-ehome-mcp', version: '0.3.0' },
+            serverInfo: { name: 'my-ehome-mcp', version: '0.4.0' },
           },
         })
       case 'ping':

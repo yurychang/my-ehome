@@ -117,13 +117,35 @@ function renderEntryMarkdown(n: Entry, allById: Map<string, Entry>): string {
         lines.push(`[[${targetTitle}]]`)
         break
       }
+      case 'embed': {
+        const target = b.target ? allById.get(b.target) : undefined
+        const targetTitle = target ? label(target) : b.target || '來源已刪除'
+        lines.push(`![[${targetTitle}]]`)
+        break
+      }
+      case 'date':
+        lines.push(`📅 ${b.dateValue || text}`)
+        break
+      case 'location':
+        lines.push(`📍 ${b.location?.name || text}${b.location?.address ? ` (${b.location.address})` : ''}`)
+        break
+      case 'columns':
+        for (const col of b.columns || []) {
+          for (const sub of col) {
+            lines.push(sub.runs?.length ? runsToText(sub.runs) : sub.text)
+          }
+        }
+        break
       case 'image':
         lines.push(
           b.asset
-            ? `![${b.asset.name}](assets/${b.asset.hash})`
+            ? `![${b.imageMeta?.caption || b.asset.name}](assets/${b.asset.hash})`
             : text || '![圖片]()',
         )
         break
+      case 'audio':
+      case 'video':
+      case 'pdf':
       case 'file':
         lines.push(
           b.asset
@@ -142,28 +164,45 @@ function renderEntryMarkdown(n: Entry, allById: Map<string, Entry>): string {
  * Converts a ProjectedNote (already filtered & masked for an Agent) into a sanitized Entry
  * so export pipelines NEVER see unauthorized private text, private blocks, or private assets (A17).
  */
+function projectedBlockToSanitized(origBlocks: Block[], pb: ProjectedNote['blocks'][number]): Block {
+  const orig = origBlocks.find((x) => x.id === pb.id)
+  const isPrivateAsset = Boolean(
+    pb.private && ['image', 'file', 'audio', 'video', 'pdf'].includes(pb.type),
+  )
+  return {
+    id: pb.id,
+    type: pb.type,
+    text: pb.text ?? '',
+    depth: pb.depth,
+    ...(pb.checked !== undefined ? { checked: pb.checked } : {}),
+    ...(pb.cells ? { cells: pb.cells } : {}),
+    ...(pb.tableMeta ? { tableMeta: structuredClone(pb.tableMeta) } : {}),
+    ...(!isPrivateAsset && pb.asset
+      ? { asset: { hash: pb.asset.id, name: pb.asset.name, mime: pb.asset.mime } }
+      : {}),
+    ...(!isPrivateAsset && pb.imageMeta ? { imageMeta: structuredClone(pb.imageMeta) } : {}),
+    ...(!isPrivateAsset && pb.ocrText ? { ocrText: pb.ocrText } : {}),
+    ...(!isPrivateAsset && pb.transcript ? { transcript: pb.transcript } : {}),
+    ...(pb.dateValue ? { dateValue: pb.dateValue } : {}),
+    ...(pb.location ? { location: structuredClone(pb.location) } : {}),
+    ...(pb.target ? { target: pb.target } : {}),
+    ...(pb.targetBlockId ? { targetBlockId: pb.targetBlockId } : {}),
+    ...(pb.columns
+      ? {
+          columns: pb.columns.map((col, idx) =>
+            col.map((sub) => projectedBlockToSanitized(orig?.columns?.[idx] || [], sub)),
+          ),
+        }
+      : {}),
+    ...(pb.private ? { private: true } : {}),
+    ...(orig?.updatedBy ? { updatedBy: orig.updatedBy } : {}),
+    ...(orig?.updatedAt ? { updatedAt: orig.updatedAt } : {}),
+    revision: pb.revision,
+  }
+}
+
 function projectedToSanitizedEntry(src: Entry, proj: ProjectedNote): Entry {
-  const safeBlocks: Block[] = proj.blocks.map((pb) => {
-    const orig = src.blocks.find((x) => x.id === pb.id)
-    const isPrivateAsset = Boolean(pb.private && (pb.type === 'image' || pb.type === 'file'))
-    return {
-      id: pb.id,
-      type: pb.type,
-      text: pb.text ?? '',
-      depth: pb.depth,
-      ...(pb.checked !== undefined ? { checked: pb.checked } : {}),
-      ...(pb.cells ? { cells: pb.cells } : {}),
-      // Only include asset reference if NOT redacted/private
-      ...(!isPrivateAsset && pb.asset
-        ? { asset: { hash: pb.asset.id, name: pb.asset.name, mime: pb.asset.mime } }
-        : {}),
-      ...(pb.target ? { target: pb.target } : {}),
-      ...(pb.private ? { private: true } : {}),
-      ...(orig?.updatedBy ? { updatedBy: orig.updatedBy } : {}),
-      ...(orig?.updatedAt ? { updatedAt: orig.updatedAt } : {}),
-      revision: pb.revision,
-    }
-  })
+  const safeBlocks: Block[] = proj.blocks.map((pb) => projectedBlockToSanitized(src.blocks, pb))
 
   return {
     id: proj.id,
@@ -183,6 +222,8 @@ function projectedToSanitizedEntry(src: Entry, proj: ProjectedNote): Entry {
     createdBy: proj.createdBy,
     updatedBy: proj.updatedBy,
     ...(proj.properties ? { properties: { ...proj.properties } } : {}),
+    ...(proj.typedProperties ? { typedProperties: structuredClone(proj.typedProperties) } : {}),
+    ...(proj.pageMeta ? { pageMeta: structuredClone(proj.pageMeta) } : {}),
     revision: proj.revision,
     blocks: safeBlocks,
   }
@@ -237,8 +278,8 @@ export function buildExport(
   // Collect only assets actually referenced by the (already authorized/projected) entries.
   // For unauthorized Agents, projectedToSanitizedEntry already stripped `b.asset` on private blocks.
   const referencedAssets = new Map<string, AssetMeta>()
-  for (const n of notesOnly) {
-    for (const b of n.blocks) {
+  const collectAssets = (bs: Block[]) => {
+    for (const b of bs) {
       if (b.asset) {
         const meta = store.getAssetMeta(b.asset.hash) || {
           hash: b.asset.hash,
@@ -248,7 +289,13 @@ export function buildExport(
         }
         referencedAssets.set(b.asset.hash, meta)
       }
+      if (b.columns) {
+        for (const col of b.columns) collectAssets(col)
+      }
     }
+  }
+  for (const n of notesOnly) {
+    collectAssets(n.blocks)
   }
 
   if (format === 'markdown') {

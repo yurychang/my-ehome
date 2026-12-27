@@ -7,8 +7,13 @@ import {
   type AgentConfig,
   type Block,
   type Entry,
+  type ImageMeta,
+  type LocationMeta,
+  type PageMeta,
   type RevisionRecord,
   type Run,
+  type TableMeta,
+  type TypedPropertyValue,
 } from './model.ts'
 
 export class CoreError extends Error {
@@ -25,6 +30,12 @@ export class CoreError extends Error {
   }
 }
 
+export type ProjectedEmbed = {
+  status: 'ok' | 'deleted' | 'unauthorized'
+  title?: string
+  blocks?: ProjectedBlock[]
+}
+
 export type ProjectedBlock = {
   id: string
   revision: string
@@ -34,9 +45,18 @@ export type ProjectedBlock = {
   text?: string
   runs?: Array<{ text: string; private?: boolean; placeholder?: string; marks?: Run['marks'] }>
   cells?: string[][]
+  tableMeta?: TableMeta
   asset?: { id: string; name: string; mime: string }
+  imageMeta?: ImageMeta
+  ocrText?: string
+  transcript?: string
+  dateValue?: string
+  location?: LocationMeta
   target?: string | null
+  targetBlockId?: string | null
   targetTitle?: string | null
+  embedded?: ProjectedEmbed
+  columns?: ProjectedBlock[][]
   private?: boolean
   placeholder?: string
   updatedBy?: string
@@ -62,6 +82,8 @@ export type ProjectedNote = {
   updatedBy: string
   revision: string
   properties?: Record<string, string>
+  typedProperties?: Record<string, TypedPropertyValue>
+  pageMeta?: PageMeta
   blocks: ProjectedBlock[]
 }
 
@@ -140,6 +162,19 @@ export function canAgentSeeEntry(
   return true
 }
 
+function blockContainsVisibleAsset(b: Block, hash: string, canReadPrivate: boolean): boolean {
+  if (b.private && !canReadPrivate) return false
+  if (b.asset?.hash === hash) return true
+  if (b.columns) {
+    for (const col of b.columns) {
+      for (const sub of col) {
+        if (blockContainsVisibleAsset(sub, hash, canReadPrivate)) return true
+      }
+    }
+  }
+  return false
+}
+
 export function canAgentSeeAsset(
   agent: AgentConfig,
   items: Entry[],
@@ -150,9 +185,7 @@ export function canAgentSeeAsset(
     if (n.folder) continue
     if (!canAgentSeeEntry(agent, items, n)) continue
     for (const b of n.blocks) {
-      if (b.asset?.hash !== hash) continue
-      if (b.private && !agent.permissions.readPrivate) continue
-      return true
+      if (blockContainsVisibleAsset(b, hash, agent.permissions.readPrivate)) return true
     }
   }
   return false
@@ -164,6 +197,7 @@ export function projectBlockForAgent(
   items: Entry[],
   note: Entry,
   b: Block,
+  embedDepth = 0,
 ): ProjectedBlock {
   const canReadPrivate = agent.permissions.readPrivate
   const base: ProjectedBlock = {
@@ -178,7 +212,12 @@ export function projectBlockForAgent(
 
   if (b.private && !canReadPrivate) {
     const token = placeholderToken(secret, agent.id, note.id, b.id, b.revision, 'block')
-    const kind = b.type === 'image' ? 'image' : b.type === 'file' ? 'file' : 'text'
+    const kind =
+      b.type === 'image'
+        ? 'image'
+        : ['file', 'audio', 'video', 'pdf'].includes(b.type)
+          ? 'file'
+          : 'text'
     const ph = formatPlaceholder(kind, token)
     return {
       ...base,
@@ -193,6 +232,89 @@ export function projectBlockForAgent(
       ...base,
       private: Boolean(b.private),
       asset: { id: b.asset.hash, name: b.asset.name, mime: b.asset.mime },
+      ...(b.imageMeta ? { imageMeta: structuredClone(b.imageMeta) } : {}),
+      ...(b.ocrText ? { ocrText: b.ocrText } : {}),
+      ...(b.transcript ? { transcript: b.transcript } : {}),
+    }
+  }
+
+  if (b.type === 'date') {
+    return {
+      ...base,
+      private: Boolean(b.private),
+      text: b.text || b.dateValue || '',
+      dateValue: b.dateValue || '',
+    }
+  }
+
+  if (b.type === 'location') {
+    return {
+      ...base,
+      private: Boolean(b.private),
+      text: b.location?.name || b.text || '',
+      ...(b.location ? { location: structuredClone(b.location) } : {}),
+    }
+  }
+
+  if (b.type === 'columns') {
+    return {
+      ...base,
+      private: Boolean(b.private),
+      columns: (b.columns || []).map((col) =>
+        col.map((sub) => projectBlockForAgent(secret, agent, items, note, sub, embedDepth)),
+      ),
+    }
+  }
+
+  if (b.type === 'embed') {
+    const target = b.target ? items.find((x) => x.id === b.target) : undefined
+    if (!target || target.deletedAt) {
+      return {
+        ...base,
+        private: Boolean(b.private),
+        target: b.target || null,
+        targetBlockId: b.targetBlockId || null,
+        embedded: { status: 'deleted' },
+      }
+    }
+    if (!canAgentSeeEntry(agent, items, target)) {
+      return {
+        ...base,
+        private: Boolean(b.private),
+        target: null,
+        targetBlockId: null,
+        embedded: { status: 'unauthorized' },
+      }
+    }
+    const sourceBlocks = b.targetBlockId
+      ? target.blocks.filter((sb) => sb.id === b.targetBlockId)
+      : target.blocks
+    if (b.targetBlockId && sourceBlocks.length === 0) {
+      return {
+        ...base,
+        private: Boolean(b.private),
+        target: target.id,
+        targetBlockId: b.targetBlockId,
+        targetTitle: projectedDisplayTitle(secret, agent, items, target),
+        embedded: { status: 'deleted' },
+      }
+    }
+    return {
+      ...base,
+      private: Boolean(b.private),
+      target: target.id,
+      targetBlockId: b.targetBlockId || null,
+      targetTitle: projectedDisplayTitle(secret, agent, items, target),
+      embedded: {
+        status: 'ok',
+        title: projectedDisplayTitle(secret, agent, items, target),
+        blocks:
+          embedDepth < 2
+            ? sourceBlocks.map((sb) =>
+                projectBlockForAgent(secret, agent, items, target, sb, embedDepth + 1),
+              )
+            : [],
+      },
     }
   }
 
@@ -218,7 +340,12 @@ export function projectBlockForAgent(
         return val
       }),
     )
-    return { ...base, private: Boolean(b.private), cells }
+    return {
+      ...base,
+      private: Boolean(b.private),
+      cells,
+      ...(b.tableMeta ? { tableMeta: structuredClone(b.tableMeta) } : {}),
+    }
   }
 
   const runs = blockRuns(b)
@@ -287,6 +414,8 @@ export function projectNoteForAgent(
     updatedBy: note.updatedBy || 'Peter',
     revision: note.revision,
     ...(note.properties ? { properties: note.properties } : {}),
+    ...(note.typedProperties ? { typedProperties: structuredClone(note.typedProperties) } : {}),
+    ...(note.pageMeta ? { pageMeta: structuredClone(note.pageMeta) } : {}),
     blocks,
   }
 }
@@ -344,6 +473,22 @@ export function renderProjectedNote(note: ProjectedNote, format: NoteFormat): un
         for (const r of b.cells.slice(1)) lines.push('| ' + r.join(' | ') + ' |')
       } else if (b.asset) {
         lines.push(b.type === 'image' ? `![${b.asset.name}](asset:${b.asset.id})` : `[${b.asset.name}](asset:${b.asset.id})`)
+      } else if (b.type === 'date') {
+        lines.push(`📅 ${b.dateValue || b.text || ''}`)
+      } else if (b.type === 'location') {
+        lines.push(`📍 ${b.location?.name || b.text || ''}${b.location?.address ? ` (${b.location.address})` : ''}`)
+      } else if (b.type === 'embed') {
+        lines.push(
+          b.embedded?.status === 'ok'
+            ? `![[${b.embedded.title || b.targetTitle || ''}]]`
+            : b.embedded?.status === 'deleted'
+              ? '![[來源已刪除]]'
+              : '![[嵌入不可見]]',
+        )
+      } else if (b.type === 'columns' && b.columns) {
+        for (const col of b.columns) {
+          for (const sub of col) lines.push(sub.placeholder || sub.text || sub.asset?.name || '')
+        }
       } else if (b.type === 'link') {
         lines.push(b.targetTitle ? `[[${b.targetTitle}]]` : '[[連結不可見]]')
       } else {
@@ -357,7 +502,19 @@ export function renderProjectedNote(note: ProjectedNote, format: NoteFormat): un
   if (note.title.trim()) lines.push(note.title.trim())
   for (const b of note.blocks) {
     if (b.placeholder) lines.push(b.placeholder)
-    else if (b.text) lines.push(b.text)
+    else if (b.type === 'date') lines.push(b.dateValue || b.text || '')
+    else if (b.type === 'location') lines.push([b.location?.name, b.location?.address].filter(Boolean).join(' '))
+    else if (b.type === 'embed') {
+      if (b.embedded?.status === 'ok') {
+        for (const eb of b.embedded.blocks || []) lines.push(eb.placeholder || eb.text || '')
+      } else if (b.embedded?.status === 'deleted') {
+        lines.push('[來源已刪除]')
+      }
+    } else if (b.type === 'columns' && b.columns) {
+      for (const col of b.columns) {
+        for (const sub of col) lines.push(sub.placeholder || sub.text || '')
+      }
+    } else if (b.text) lines.push(b.text)
     else if (b.asset) lines.push(b.asset.name)
     else if (b.cells) lines.push(b.cells.map((r) => r.join('\t')).join('\n'))
     else if (b.targetTitle) lines.push(b.targetTitle)

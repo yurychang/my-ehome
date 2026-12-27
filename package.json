@@ -1,7 +1,7 @@
 {
   "name": "my-ehome",
   "productName": "My EHome",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "main": "build/main.cjs",
@@ -19,6 +19,7 @@
     "smoke": "npm run build && node tests/smoke.mjs",
     "smoke:p2": "npm run build && node tests/smoke-phase2.mjs",
     "smoke:p3": "npm run build && node tests/smoke-phase3.mjs",
+    "smoke:p4": "npm run build && node tests/smoke-phase4.mjs",
     "package": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {

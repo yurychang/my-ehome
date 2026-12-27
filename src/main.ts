@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, protocol, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, protocol, shell, globalShortcut, Tray, Menu, nativeImage } from 'electron'
 import { readFileSync, writeFileSync, copyFileSync } from 'node:fs'
 import { join, basename, extname } from 'node:path'
 import {
@@ -10,11 +10,13 @@ import {
 } from './client'
 import type {
   Asset,
+  CompoundSearchFilter,
   CreateAgentInput,
   ExportFormat,
   ImportConflictPolicy,
   ImportPreview,
   Library,
+  QuickNoteDraft,
   ServiceInfo,
   SyncConfig,
   SyncConflictResolution,
@@ -290,6 +292,163 @@ if (!app.requestSingleInstanceLock()) {
           })
         },
       )
+
+      // Phase 4 IPC: Compound Search, Saved Searches, Templates, Backlinks, Tags, Quick Note, Multi-Window
+      ipcMain.handle('compound-search', (_, query: string, filter?: CompoundSearchFilter) =>
+        internalCall('POST', '/search/compound', { query, filter: filter || {} }),
+      )
+      ipcMain.handle('saved-searches-list', () => internalCall('GET', '/saved-searches'))
+      ipcMain.handle('saved-searches-save', (_, input: { name: string; query: string; filter: CompoundSearchFilter }) =>
+        internalCall('POST', '/saved-searches', input),
+      )
+      ipcMain.handle('saved-searches-delete', (_, id: string) =>
+        internalCall('DELETE', `/saved-searches/${encodeURIComponent(id)}`),
+      )
+      ipcMain.handle('templates-list', () => internalCall('GET', '/templates'))
+      ipcMain.handle('templates-create', (_, input: Record<string, unknown>) =>
+        internalCall('POST', '/templates', input),
+      )
+      ipcMain.handle('templates-delete', (_, id: string) =>
+        internalCall('DELETE', `/templates/${encodeURIComponent(id)}`),
+      )
+      ipcMain.handle('templates-apply', (_, id: string, opts?: Record<string, unknown>) =>
+        internalCall('POST', `/templates/${encodeURIComponent(id)}/apply`, opts || {}),
+      )
+      ipcMain.handle('backlinks', (_, noteId: string) =>
+        internalCall('GET', `/notes/${encodeURIComponent(noteId)}/backlinks`),
+      )
+      ipcMain.handle('tags-merge', (_, from: string, to: string) =>
+        internalCall('POST', '/tags/merge', { from, to }),
+      )
+      ipcMain.handle('tags-rename', (_, from: string, to: string) =>
+        internalCall('POST', '/tags/merge', { from, to }),
+      )
+      ipcMain.handle('quick-draft-load', () => internalCall('GET', '/quick-draft'))
+      ipcMain.handle('quick-draft-save', (_, draft: QuickNoteDraft) =>
+        internalCall('PUT', '/quick-draft', draft),
+      )
+      ipcMain.handle('quick-draft-clear', () => internalCall('DELETE', '/quick-draft'))
+      ipcMain.handle('quick-commit', (_, draft: QuickNoteDraft) =>
+        internalCall('POST', '/quick-commit', draft),
+      )
+
+      const childWindows = new Set<BrowserWindow>()
+      let quickWin: BrowserWindow | null = null
+
+      function createStandaloneNoteWindow(noteId: string) {
+        const sub = new BrowserWindow({
+          show: !process.env.EHOME_TEST_DIR,
+          width: 980,
+          height: 760,
+          minWidth: 520,
+          minHeight: 420,
+          backgroundColor: '#fcfaf7',
+          autoHideMenuBar: true,
+          webPreferences: {
+            backgroundThrottling: !process.env.EHOME_TEST_DIR,
+            preload: join(__dirname, 'preload.cjs'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        })
+        sub.removeMenu()
+        sub.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+        sub.webContents.on('will-navigate', (e) => e.preventDefault())
+        childWindows.add(sub)
+        sub.on('closed', () => childWindows.delete(sub))
+        void sub.loadFile(join(__dirname, 'index.html'), { query: { note: noteId, standalone: '1' } })
+        return sub
+      }
+
+      function openQuickNoteWindow() {
+        if (quickWin && !quickWin.isDestroyed()) {
+          quickWin.show()
+          quickWin.focus()
+          return
+        }
+        quickWin = new BrowserWindow({
+          show: !process.env.EHOME_TEST_DIR,
+          width: 560,
+          height: 480,
+          minWidth: 420,
+          minHeight: 340,
+          backgroundColor: '#fcfaf7',
+          autoHideMenuBar: true,
+          title: '快速記事 — My EHome',
+          webPreferences: {
+            backgroundThrottling: !process.env.EHOME_TEST_DIR,
+            preload: join(__dirname, 'preload.cjs'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        })
+        quickWin.removeMenu()
+        quickWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+        quickWin.webContents.on('will-navigate', (e) => e.preventDefault())
+        quickWin.on('closed', () => {
+          quickWin = null
+        })
+        void quickWin.loadFile(join(__dirname, 'index.html'), { query: { mode: 'quick' } })
+      }
+
+      ipcMain.handle('open-note-window', (_, noteId: string) => {
+        createStandaloneNoteWindow(noteId)
+      })
+      ipcMain.handle('open-quick-window', () => {
+        openQuickNoteWindow()
+      })
+
+      // Global shortcut & system tray for Quick Note (skip in isolated automated tests)
+      let tray: Tray | null = null
+      if (!process.env.EHOME_TEST_DIR) {
+        try {
+          globalShortcut.register('CommandOrControl+Shift+N', () => openQuickNoteWindow())
+        } catch {}
+        try {
+          // 16x16 terracotta square PNG data URL for system tray
+          const iconDataUrl =
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHklEQVR42mP8z4ADMLFIwwCjGoYajGoYajCqAVcGAD4fA/9q6r1BAAAAAElFTkSuQmCC'
+          tray = new Tray(nativeImage.createFromDataURL(iconDataUrl))
+          tray.setToolTip('My EHome — 個人筆記')
+          tray.setContextMenu(
+            Menu.buildFromTemplate([
+              {
+                label: '開啟 My EHome',
+                click: () => {
+                  win.show()
+                  win.focus()
+                },
+              },
+              {
+                label: '快速記事 (Ctrl+Shift+N)',
+                click: () => openQuickNoteWindow(),
+              },
+              { type: 'separator' },
+              {
+                label: '結束',
+                click: () => win.close(),
+              },
+            ]),
+          )
+          tray.on('double-click', () => openQuickNoteWindow())
+        } catch {}
+      }
+
+      win.on('closed', () => {
+        for (const cw of childWindows) {
+          if (!cw.isDestroyed()) cw.close()
+        }
+        if (quickWin && !quickWin.isDestroyed()) quickWin.close()
+        if (tray) {
+          tray.destroy()
+          tray = null
+        }
+        try {
+          globalShortcut.unregisterAll()
+        } catch {}
+      })
 
       win.on('close', (e) => {
         if (!closeAllowed && loaded && !win.webContents.isCrashed()) {

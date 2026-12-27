@@ -52,6 +52,24 @@ const api: Bridge = {
   importPickAndPreview: () => ipcRenderer.invoke('import-pick-preview'),
   importExecute: (filePath, format, policy) =>
     ipcRenderer.invoke('import-execute', filePath, format, policy),
+  // Phase 4
+  compoundSearch: (query, filter) => ipcRenderer.invoke('compound-search', query, filter),
+  savedSearchesList: () => ipcRenderer.invoke('saved-searches-list'),
+  savedSearchesSave: (input) => ipcRenderer.invoke('saved-searches-save', input),
+  savedSearchesDelete: (id) => ipcRenderer.invoke('saved-searches-delete', id),
+  templatesList: () => ipcRenderer.invoke('templates-list'),
+  templatesCreate: (input) => ipcRenderer.invoke('templates-create', input),
+  templatesDelete: (id) => ipcRenderer.invoke('templates-delete', id),
+  templatesApply: (id, opts) => ipcRenderer.invoke('templates-apply', id, opts),
+  backlinks: (noteId) => ipcRenderer.invoke('backlinks', noteId),
+  tagsMerge: (from, to) => ipcRenderer.invoke('tags-merge', from, to),
+  tagsRename: (from, to) => ipcRenderer.invoke('tags-rename', from, to),
+  quickDraftLoad: () => ipcRenderer.invoke('quick-draft-load'),
+  quickDraftSave: (draft) => ipcRenderer.invoke('quick-draft-save', draft),
+  quickDraftClear: () => ipcRenderer.invoke('quick-draft-clear'),
+  quickCommit: (draft) => ipcRenderer.invoke('quick-commit', draft),
+  openNoteWindow: (noteId) => ipcRenderer.invoke('open-note-window', noteId),
+  openQuickWindow: () => ipcRenderer.invoke('open-quick-window'),
 }
 
 contextBridge.exposeInMainWorld('home', api)

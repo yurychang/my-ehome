@@ -51,8 +51,16 @@ function blockSemanticKey(b: Block): string {
     checked: b.checked ?? null,
     cells: b.cells || null,
     privateCells: b.privateCells || null,
+    tableMeta: b.tableMeta || null,
     asset: b.asset ? { hash: b.asset.hash, name: b.asset.name, mime: b.asset.mime } : null,
+    imageMeta: b.imageMeta || null,
+    ocrText: b.ocrText || null,
+    transcript: b.transcript || null,
+    dateValue: b.dateValue || null,
+    location: b.location || null,
     target: b.target || null,
+    targetBlockId: b.targetBlockId || null,
+    columns: b.columns ? b.columns.map((col) => col.map((sub) => [sub.id, blockSemanticKey(sub)])) : null,
     private: Boolean(b.private),
   })
 }
@@ -71,6 +79,8 @@ function entrySemanticKey(e: Entry | null): string {
     private: Boolean(e.private),
     deletedAt: e.deletedAt,
     properties: e.properties || null,
+    typedProperties: e.typedProperties || null,
+    pageMeta: e.pageMeta || null,
     blocks: e.blocks.map((b) => [b.id, blockSemanticKey(b)]),
   })
 }
@@ -678,6 +688,17 @@ export class SyncEngine {
     return { library: nextLib, recoveryPointId }
   }
 
+  private collectBlockAssets(blocks: Block[]): Block[] {
+    const out: Block[] = []
+    for (const b of blocks) {
+      if (b.asset) out.push(b)
+      if (b.columns) {
+        for (const col of b.columns) out.push(...this.collectBlockAssets(col))
+      }
+    }
+    return out
+  }
+
   private collectRequiredDownloadHashes(items: Entry[]): Set<string> {
     const pinnedSet = new Set<string>()
     for (const pid of this.config.pinnedOfflineIds) {
@@ -688,7 +709,7 @@ export class SyncEngine {
       if (n.deletedAt) continue
       const shouldDownload = this.config.downloadMode === 'full' || pinnedSet.has(n.id)
       if (!shouldDownload) continue
-      for (const b of n.blocks) {
+      for (const b of this.collectBlockAssets(n.blocks)) {
         if (b.asset) need.add(b.asset.hash)
       }
     }
@@ -704,7 +725,7 @@ export class SyncEngine {
       // 1. Upload assets first (sync.md step 4)
       const assetsMeta: Record<string, AssetMeta> = {}
       for (const n of localLib.items) {
-        for (const b of n.blocks) {
+        for (const b of this.collectBlockAssets(n.blocks)) {
           if (!b.asset) continue
           const meta = this.store.getAssetMeta(b.asset.hash)
           const bytes = this.store.readAssetBytes(b.asset.hash)
@@ -750,6 +771,8 @@ export class SyncEngine {
         notes: noteSummaries,
         tombstones: { ...this.store.tombstones },
         assetsMeta,
+        templates: structuredClone(this.store.templates),
+        savedSearches: structuredClone(this.store.savedSearches),
         opIds: [uid()],
       }
       const { etag: newEtag } = await provider.writeManifest(nextManifest, etag)
@@ -798,6 +821,10 @@ export class SyncEngine {
           }
         }
         this.store.tombstones = { ...(manifest.tombstones || {}) }
+        if (Array.isArray(manifest.templates)) this.store.templates = structuredClone(manifest.templates)
+        if (Array.isArray(manifest.savedSearches)) {
+          this.store.savedSearches = structuredClone(manifest.savedSearches)
+        }
       }
 
       // Download required assets per full/on_demand mode
@@ -882,6 +909,23 @@ export class SyncEngine {
         for (const [hash, meta] of Object.entries(remoteManifest?.assetsMeta || {})) {
           this.store.registerAssetMeta(meta)
           this.store.assetsMeta[hash] = meta
+        }
+
+        // Merge shared templates & saved searches by ID (latest wins)
+        if (remoteManifest?.templates?.length) {
+          const tMap = new Map(this.store.templates.map((t) => [t.id, t]))
+          for (const rt of remoteManifest.templates) {
+            const lt = tMap.get(rt.id)
+            if (!lt || rt.updatedAt > lt.updatedAt) tMap.set(rt.id, structuredClone(rt))
+          }
+          this.store.templates = [...tMap.values()]
+        }
+        if (remoteManifest?.savedSearches?.length) {
+          const sMap = new Map(this.store.savedSearches.map((s) => [s.id, s]))
+          for (const rs of remoteManifest.savedSearches) {
+            if (!sMap.has(rs.id)) sMap.set(rs.id, structuredClone(rs))
+          }
+          this.store.savedSearches = [...sMap.values()]
         }
 
         const conflictByNoteId = new Map(this.conflicts.map((c) => [c.noteId, c]))
@@ -1027,7 +1071,7 @@ export class SyncEngine {
           ...(remoteManifest?.assetsMeta || {}),
         }
         for (const n of notesToPush) {
-          for (const b of n.blocks) {
+          for (const b of this.collectBlockAssets(n.blocks)) {
             if (!b.asset) continue
             const hash = b.asset.hash
             const meta = this.store.getAssetMeta(hash) || {
@@ -1134,7 +1178,9 @@ export class SyncEngine {
           pushedIds.size > 0 ||
           notesToDeleteRemote.length > 0 ||
           Object.keys(mergedTombstones).length !== Object.keys(remoteManifest.tombstones || {}).length ||
-          Object.keys(remoteAssetsMeta).length !== Object.keys(remoteManifest.assetsMeta || {}).length
+          Object.keys(remoteAssetsMeta).length !== Object.keys(remoteManifest.assetsMeta || {}).length ||
+          this.store.templates.length !== (remoteManifest.templates?.length || 0) ||
+          this.store.savedSearches.length !== (remoteManifest.savedSearches?.length || 0)
 
         let finalEtag = remoteEtag
         if (shouldWriteManifest) {
@@ -1146,6 +1192,8 @@ export class SyncEngine {
             notes: nextRemoteNotes,
             tombstones: mergedTombstones,
             assetsMeta: remoteAssetsMeta,
+            templates: structuredClone(this.store.templates),
+            savedSearches: structuredClone(this.store.savedSearches),
             opIds: [...(remoteManifest?.opIds || []).slice(-49), uid()],
           }
           try {

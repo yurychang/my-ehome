@@ -32,11 +32,14 @@ import {
   type Library,
   type NotificationItem,
   type Prefs,
+  type QuickNoteDraft,
   type RecoveryPoint,
   type RevisionRecord,
+  type SavedSearch,
   type SyncConfig,
   type SyncConflict,
   type SyncProviderKind,
+  type TemplateItem,
   type TombstoneRecord,
 } from './model.ts'
 
@@ -58,6 +61,8 @@ export type Root = {
   sharedPrefs?: SharedPrefs
   tombstones?: Record<string, TombstoneRecord>
   assetsMeta?: Record<string, AssetMeta>
+  templates?: TemplateItem[]
+  savedSearches?: SavedSearch[]
   // Legacy P1/P2 field for read-only migration compatibility
   prefs?: Partial<Prefs>
 }
@@ -112,6 +117,8 @@ export class LibraryStore {
   rootId: string = ''
   tombstones: Record<string, TombstoneRecord> = {}
   assetsMeta: Record<string, AssetMeta> = {}
+  templates: TemplateItem[] = []
+  savedSearches: SavedSearch[] = []
   /** Tracks hashes of recently written note files by this process to suppress self-watch loops. */
   recentSelfWrites = new Map<string, { hash: string; at: number }>()
   /** Test hook: simulate recovery point directory failure if set. */
@@ -200,26 +207,40 @@ export class LibraryStore {
     return fullMeta
   }
 
-  private detectMime(data: Uint8Array): string {
+  private detectMime(data: Uint8Array, name = ''): string {
     const sig = Buffer.from(data.subarray(0, 12)).toString('hex')
-    return sig.startsWith('89504e470d0a1a0a')
-      ? 'image/png'
-      : sig.startsWith('ffd8ff')
-        ? 'image/jpeg'
-        : sig.startsWith('47494638')
-          ? 'image/gif'
-          : sig.startsWith('52494646') && sig.endsWith('57454250')
-            ? 'image/webp'
-            : sig.startsWith('25504446')
-              ? 'application/pdf'
-              : 'application/octet-stream'
+    if (sig.startsWith('89504e470d0a1a0a')) return 'image/png'
+    if (sig.startsWith('ffd8ff')) return 'image/jpeg'
+    if (sig.startsWith('47494638')) return 'image/gif'
+    if (sig.startsWith('52494646') && sig.endsWith('57454250')) return 'image/webp'
+    if (sig.startsWith('52494646') && sig.endsWith('57415645')) return 'audio/wav'
+    if (sig.startsWith('25504446')) return 'application/pdf'
+    if (sig.startsWith('494433') || sig.startsWith('fffb') || sig.startsWith('fff3')) return 'audio/mpeg'
+    if (sig.startsWith('4f676753')) return 'audio/ogg'
+    if (sig.startsWith('1a45dfa3')) {
+      return /\.(webm|mp4|mkv|mov)$/i.test(name) && !/voice|audio|rec/i.test(name)
+        ? 'video/webm'
+        : 'audio/webm'
+    }
+    if (sig.slice(8, 16) === '66747970') {
+      return /\.(m4a|aac)$/i.test(name) ? 'audio/mp4' : 'video/mp4'
+    }
+    const lower = name.toLowerCase()
+    if (lower.endsWith('.mp3')) return 'audio/mpeg'
+    if (lower.endsWith('.wav')) return 'audio/wav'
+    if (lower.endsWith('.ogg')) return 'audio/ogg'
+    if (lower.endsWith('.m4a')) return 'audio/mp4'
+    if (lower.endsWith('.mp4')) return 'video/mp4'
+    if (lower.endsWith('.webm')) return 'video/webm'
+    if (lower.endsWith('.pdf')) return 'application/pdf'
+    return 'application/octet-stream'
   }
 
   add(name: string, data: Uint8Array): Asset {
     const hash = createHash('sha256').update(data).digest('hex')
     const file = this.asset(hash)
     if (!existsSync(file)) atomic(file, data)
-    const mime = this.detectMime(data)
+    const mime = this.detectMime(data, name)
     const safeName = name.replace(/[\\/:*?"<>|]/g, '_')
     this.assetsMeta[hash] = { hash, name: safeName, mime, size: data.byteLength }
     return { hash, name: safeName, mime, size: data.byteLength }
@@ -286,6 +307,8 @@ export class LibraryStore {
     this.rootId = root.rootId || uid()
     this.tombstones = root.tombstones ? { ...root.tombstones } : {}
     this.assetsMeta = root.assetsMeta ? { ...root.assetsMeta } : {}
+    this.templates = Array.isArray(root.templates) ? structuredClone(root.templates) : []
+    this.savedSearches = Array.isArray(root.savedSearches) ? structuredClone(root.savedSearches) : []
 
     const items: Entry[] = root.ids.map((id) => {
       const n = JSON.parse(readFileSync(this.path(id), 'utf8'))
@@ -379,6 +402,8 @@ export class LibraryStore {
       sharedPrefs: shared,
       tombstones: this.tombstones,
       assetsMeta: this.assetsMeta,
+      templates: this.templates,
+      savedSearches: this.savedSearches,
     }
     const commit: Commit = { root, devicePrefs: device, writes, removed }
     if (existsSync(this.pending)) this.apply(JSON.parse(readFileSync(this.pending, 'utf8')))
@@ -569,6 +594,26 @@ export class LibraryStore {
 
   saveExternalIssues(issues: ExternalIssue[]) {
     atomic(join(this.dir, '.local', 'external-issues.json'), JSON.stringify(issues.slice(0, 100), null, 2))
+  }
+
+  // --- Phase 4: Quick Note Draft (local only, survives unexpected close) ---
+  loadQuickDraft(): QuickNoteDraft | null {
+    const file = join(this.dir, '.local', 'quick-draft.json')
+    if (!existsSync(file)) return null
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')) as QuickNoteDraft
+    } catch {
+      return null
+    }
+  }
+
+  saveQuickDraft(draft: QuickNoteDraft) {
+    atomic(join(this.dir, '.local', 'quick-draft.json'), JSON.stringify(draft, null, 2))
+  }
+
+  clearQuickDraft() {
+    const file = join(this.dir, '.local', 'quick-draft.json')
+    if (existsSync(file)) unlinkSync(file)
   }
 
   // --- Phase 3: Recovery Points (local only, required before one-way overwrite) ---

@@ -12,11 +12,13 @@ import type {
   AssetMeta,
   Entry,
   RevisionRecord,
+  SavedSearch,
   SyncConfig,
   SyncFolderConfig,
   SyncGDriveConfig,
   SyncGitHubConfig,
   SyncProviderKind,
+  TemplateItem,
   TombstoneRecord,
 } from './model.ts'
 
@@ -37,6 +39,8 @@ export type RemoteManifest = {
   notes: Record<string, RemoteNoteSummary>
   tombstones: Record<string, TombstoneRecord>
   assetsMeta: Record<string, AssetMeta>
+  templates?: TemplateItem[]
+  savedSearches?: SavedSearch[]
   opIds?: string[]
 }
 
