@@ -3,7 +3,7 @@ import {
   USER_ACTOR,
   below,
   blockRuns,
-  canMove,
+  validParent,
   label,
   normalize,
   runsToHtml,
@@ -709,6 +709,7 @@ export class SyncEngine {
     mode: SyncInitialMode,
     localLib: Library,
     saveLibrary: (next: Library, summary: string) => void,
+    latestLibrary: () => Library = () => localLib,
   ): Promise<{ library: Library; recoveryPointId?: string }> {
     if (cfg.provider === 'none') {
       this.disconnect()
@@ -764,7 +765,7 @@ export class SyncEngine {
     }
 
     // Default: ID-based merge (same-name different-ID both preserved!)
-    const nextLib = await this.runSync(localLib, saveLibrary, true)
+    const nextLib = await this.runSync(localLib, saveLibrary, true, latestLibrary)
     return { library: nextLib, recoveryPointId }
   }
 
@@ -948,6 +949,59 @@ export class SyncEngine {
     }
   }
 
+  get isSyncing(): boolean {
+    return this.syncing
+  }
+
+  /** 將同步期間 (started 之後) 的本機新增、刪除與修改併入同步結果。 */
+  private mergeLatestEdits(
+    started: Map<string, Entry>,
+    latest: Entry[],
+    synced: Entry[],
+    conflicts: Map<string, SyncConflict>,
+    remoteSource: string,
+  ): Entry[] {
+    const latestMap = new Map(latest.map((n) => [n.id, n]))
+    const syncedIds = new Set(synced.map((n) => n.id))
+    const out: Entry[] = []
+    for (const s of synced) {
+      const before = started.get(s.id)
+      const now = latestMap.get(s.id)
+      if (!before) out.push(s)
+      else if (!now) continue // 同步期間已永久刪除
+      else if (now.revision === before.revision) out.push(s)
+      else if (s.revision === before.revision) out.push(now)
+      else {
+        const res = threeWayMergeEntry(before, now, s)
+        if (res.kind === 'merged') out.push(res.entry)
+        else {
+          out.push(now)
+          if (res.kind === 'conflict') {
+            conflicts.set(s.id, {
+              id: uid(),
+              noteId: s.id,
+              detectedAt: Date.now(),
+              reason: res.reason,
+              localSource: '本機裝置',
+              remoteSource,
+              base: structuredClone(before),
+              local: structuredClone(now),
+              remote: structuredClone(s),
+              blockDiffs: res.blockDiffs,
+            })
+          }
+        }
+      }
+    }
+    for (const n of latest) {
+      if (syncedIds.has(n.id)) continue
+      const before = started.get(n.id)
+      // 同步期間新增，或遠端刪除的同時本機又有修改，皆保留本機內容
+      if (!before || before.revision !== n.revision) out.push(n)
+    }
+    return out
+  }
+
   /**
    * Executes one full sync cycle with ETag optimistic retry, three-way merge,
    * conflict isolation (other notes keep syncing!), and asset-first ordering (A12-A15).
@@ -956,6 +1010,7 @@ export class SyncEngine {
     localLib: Library,
     saveLibrary: (next: Library, summary: string) => void,
     force = false,
+    latestLibrary: () => Library = () => localLib,
   ): Promise<Library> {
     if (this.config.provider === 'none') return localLib
     if (this.config.paused && !force) return localLib
@@ -1139,12 +1194,20 @@ export class SyncEngine {
         }
 
         // Guard against parent cycles introduced by concurrent moves
-        const nextItems = [...nextLocalMap.values()]
-        for (const item of nextItems) {
-          if (item.parent && !canMove(nextItems, item, item.parent)) {
-            item.parent = ''
-            localChanged = true
-          }
+        let nextItems = [...nextLocalMap.values()]
+        const unavailable = new Set(failed.map((f) => f.id))
+        for (const [i, item] of nextItems.entries()) {
+          // 衝突中的項目不改動。父項只是這次下載失敗時，下次同步再判斷
+          if (conflictByNoteId.has(item.id) || unavailable.has(item.parent)) continue
+          if (validParent(nextItems, item)) continue
+          // 必須更新修訂，否則記憶體與檔案不一致，會被誤認為外部修改
+          const fixed: Entry = { ...item, parent: '', updated: Date.now(), revision: uid() }
+          nextItems[i] = fixed
+          nextBaseEntries[item.id] = structuredClone(fixed)
+          const queued = notesToPush.findIndex((n) => n.id === item.id)
+          if (queued >= 0) notesToPush[queued] = fixed
+          else notesToPush.push(fixed)
+          localChanged = true
         }
 
         // 1. Upload required local assets BEFORE updating remote notes & manifest (A14)
@@ -1297,14 +1360,17 @@ export class SyncEngine {
 
         // Persist updated local library (preserving local device prefs!)
         if (localChanged) {
-          const nextCurrent = nextItems.some((x) => x.id === currentLib.prefs.current && !x.deletedAt)
-            ? currentLib.prefs.current
+          // 傳輸期間使用者可能繼續編輯，併入最新內容後才存檔。此處到存檔之間不可有 await
+          const latest = latestLibrary()
+          nextItems = this.mergeLatestEdits(localMap, latest.items, nextItems, conflictByNoteId, provider.label)
+          const nextCurrent = nextItems.some((x) => x.id === latest.prefs.current && !x.deletedAt)
+            ? latest.prefs.current
             : nextItems.find((x) => !x.folder && !x.deletedAt)?.id || ''
           currentLib = {
             items: nextItems,
             prefs: {
-              ...currentLib.prefs,
-              retention: remoteManifest?.sharedPrefs?.retention ?? currentLib.prefs.retention,
+              ...latest.prefs,
+              retention: remoteManifest?.sharedPrefs?.retention ?? latest.prefs.retention,
               current: nextCurrent,
             },
           }

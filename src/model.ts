@@ -620,6 +620,13 @@ export function below(items: Entry[], id: string) {
   return set
 }
 
+/** 歸屬結構是否有效: 父項存在、資料夾不在筆記內，且沒有循環。父項在垃圾桶內仍屬有效。 */
+export function validParent(items: Entry[], n: Entry) {
+  if (!n.parent) return true
+  const p = items.find((x) => x.id === n.parent)
+  return !!p && (!n.folder || p.folder) && !below(items, n.id).has(n.parent)
+}
+
 export function canMove(items: Entry[], n: Entry, target: string) {
   const p = items.find((x) => x.id === target)
   return (
