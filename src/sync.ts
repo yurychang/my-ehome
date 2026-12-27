@@ -14,6 +14,8 @@ import {
   type Block,
   type Entry,
   type Library,
+  type GDriveAuth,
+  type GDriveAuthSummary,
   type SyncBlockDiff,
   type SyncConfig,
   type SyncConfigSummary,
@@ -26,12 +28,14 @@ import {
   type TombstoneRecord,
 } from './model.ts'
 import {
+  GoogleDriveSyncProvider,
   SyncProviderError,
   createSyncProvider,
   type RemoteManifest,
   type RemoteNoteSummary,
   type SyncProvider,
 } from './sync-provider.ts'
+import { GoogleOAuthError, googleClient, refreshGoogleToken, type GoogleTokens } from './google-oauth.ts'
 
 export const PLAINTEXT_SYNC_WARNING =
   '同步會將筆記與私密原文及私密標記以明文傳送至您選定的外部儲存來源，不額外加密，且無法保證提供者的歷史版本已清除原文。Agent 憑證、授權與本機外觀設定不會同步。'
@@ -379,7 +383,15 @@ export function threeWayMergeEntry(
 // Sync Engine (A12, A13, A14, A15)
 // ============================================================================
 
-export function summarizeSyncConfig(cfg: SyncConfig): SyncConfigSummary {
+function summarizeGDriveAuth(auth: GDriveAuth | null): GDriveAuthSummary {
+  return {
+    available: Boolean(googleClient()),
+    signedIn: Boolean(auth),
+    accountName: auth?.accountName || '',
+  }
+}
+
+export function summarizeSyncConfig(cfg: SyncConfig, auth: GDriveAuth | null = null): SyncConfigSummary {
   return {
     provider: cfg.provider,
     autoSync: cfg.autoSync,
@@ -405,11 +417,12 @@ export function summarizeSyncConfig(cfg: SyncConfig): SyncConfigSummary {
           gdrive: {
             folderId: cfg.gdrive.folderId,
             folderName: cfg.gdrive.folderName,
-            hasToken: Boolean(cfg.gdrive.accessToken),
+            hasToken: Boolean(cfg.gdrive.accessToken || auth),
             ...(cfg.gdrive.apiBaseUrl ? { apiBaseUrl: cfg.gdrive.apiBaseUrl } : {}),
           },
         }
       : {}),
+    gdriveAuth: summarizeGDriveAuth(auth),
   }
 }
 
@@ -421,6 +434,10 @@ export class SyncEngine {
   private syncing = false
   private lastError: string | null = null
   private failedItems: SyncFailedItem[] = []
+  private gdriveAuth: GDriveAuth | null
+  private gdriveRefresh: Promise<string> | null = null
+  /** Google 端點，測試時可改指向模擬伺服器。 */
+  googleEndpoints: { tokenUrl?: string; apiBaseUrl?: string } = {}
   /** Optional custom provider factory override for testing fault injection. */
   providerFactory?: (cfg: SyncConfig) => SyncProvider | null
 
@@ -429,6 +446,7 @@ export class SyncEngine {
     this.config = store.loadSyncConfig()
     this.baseState = store.loadSyncBase()
     this.conflicts = store.loadConflicts()
+    this.gdriveAuth = store.loadGDriveAuth()
   }
 
   getConfig(): SyncConfig {
@@ -436,7 +454,7 @@ export class SyncEngine {
   }
 
   getConfigSummary(): SyncConfigSummary {
-    return summarizeSyncConfig(this.config)
+    return summarizeSyncConfig(this.config, this.gdriveAuth)
   }
 
   getConflicts(): SyncConflict[] {
@@ -444,7 +462,67 @@ export class SyncEngine {
   }
 
   private buildProvider(cfg: SyncConfig = this.config): SyncProvider | null {
-    return this.providerFactory ? this.providerFactory(cfg) : createSyncProvider(cfg)
+    if (this.providerFactory) return this.providerFactory(cfg)
+    return createSyncProvider(cfg, this.gdriveAuth ? (rejected) => this.gdriveToken(rejected) : undefined)
+  }
+
+  /** 取得有效的 Google 憑證，到期前一分鐘或遭拒時自動換發。 */
+  private async gdriveToken(rejected?: string): Promise<string> {
+    const auth = this.gdriveAuth
+    if (!auth) throw new SyncProviderError('AUTH_FAILED', '請先登入 Google Drive', false)
+    if (auth.accessToken !== rejected && auth.expiresAt - 60_000 > Date.now()) return auth.accessToken
+    this.gdriveRefresh ??= this.refreshGDriveAuth(auth).finally(() => {
+      this.gdriveRefresh = null
+    })
+    return this.gdriveRefresh
+  }
+
+  private async refreshGDriveAuth(auth: GDriveAuth): Promise<string> {
+    const client = googleClient()
+    if (!client) throw new SyncProviderError('INVALID_CONFIG', '此版本尚未設定 Google 登入用戶端', false)
+    try {
+      const tokens = await refreshGoogleToken(client, auth.refreshToken, this.googleEndpoints.tokenUrl)
+      // 換發期間若已登出或換帳號，不可寫回舊憑證
+      if (this.gdriveAuth === auth) {
+        this.gdriveAuth = { ...auth, ...tokens }
+        this.store.saveGDriveAuth(this.gdriveAuth)
+      }
+      return tokens.accessToken
+    } catch (err) {
+      if (err instanceof GoogleOAuthError && err.reauth) {
+        throw new SyncProviderError('AUTH_FAILED', 'Google Drive 登入已失效，請到「設定 → 同步」重新登入', false)
+      }
+      throw new SyncProviderError('NETWORK_ERROR', err instanceof Error ? err.message : String(err), true)
+    }
+  }
+
+  /**
+   * 儲存瀏覽器登入取得的憑證。換成不同帳號時先關閉原同步，
+   * 避免以舊帳號的共同祖先比對新帳號，誤將本機筆記視為遠端已刪除。
+   */
+  async setGDriveAuth(tokens: GoogleTokens): Promise<{ auth: GDriveAuthSummary; accountChanged: boolean }> {
+    if (!tokens?.accessToken || !tokens.refreshToken || !Number.isFinite(tokens.expiresAt)) {
+      throw new SyncProviderError('INVALID_CONFIG', 'Google 登入資料不完整', false)
+    }
+    const account = await new GoogleDriveSyncProvider({
+      folderId: '',
+      folderName: '',
+      accessToken: tokens.accessToken,
+      apiBaseUrl: this.googleEndpoints.apiBaseUrl,
+    }).account()
+    while (this.syncing) await new Promise((r) => setTimeout(r, 50))
+
+    const accountChanged = this.config.provider === 'gdrive' && this.gdriveAuth?.accountId !== account.id
+    if (accountChanged) this.disconnect()
+    this.gdriveAuth = {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: tokens.expiresAt,
+      accountId: account.id,
+      accountName: account.name,
+    }
+    this.store.saveGDriveAuth(this.gdriveAuth)
+    return { auth: summarizeGDriveAuth(this.gdriveAuth), accountChanged }
   }
 
   /**
@@ -532,6 +610,8 @@ export class SyncEngine {
   }
 
   disconnect(): void {
+    this.gdriveAuth = null
+    this.store.saveGDriveAuth(null)
     this.config = {
       provider: 'none',
       autoSync: true,
@@ -894,7 +974,8 @@ export class SyncEngine {
       for (let attempt = 0; attempt < 3; attempt++) {
         failed.length = 0
         const { manifest: remoteManifest, etag: remoteEtag } = await provider.readManifest()
-        const baseMap = this.baseState.baseEntries
+        // 遠端清單不存在代表同步資料夾是新的或已遺失，不可視為遠端刪除所有筆記
+        const baseMap = remoteManifest ? this.baseState.baseEntries : {}
         const localMap = new Map(currentLib.items.map((n) => [n.id, n]))
         const remoteSummaries = remoteManifest?.notes || {}
 

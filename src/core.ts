@@ -53,6 +53,7 @@ import {
   type RevisionRecord,
   type Run,
   type SavedSearch,
+  type GDriveAuthSummary,
   type SyncConfig,
   type SyncConfigSummary,
   type SyncConflict,
@@ -101,6 +102,7 @@ import {
 } from './external-watch.ts'
 import { SyncEngine } from './sync.ts'
 import { SyncProviderError } from './sync-provider.ts'
+import type { GoogleTokens } from './google-oauth.ts'
 
 export { CoreError }
 
@@ -474,6 +476,18 @@ export class CoreService {
       }
     } catch (err) {
       this.notify('sync_error', '同步連接失敗', err instanceof Error ? err.message : String(err))
+      this.mapSyncError(err)
+    }
+  }
+
+  async userSyncSetGDriveAuth(
+    tokens: GoogleTokens,
+  ): Promise<{ auth: GDriveAuthSummary; accountChanged: boolean }> {
+    try {
+      const res = await this.syncEngine.setGDriveAuth(tokens)
+      this.audit(USER_ACTOR, 'sync.gdrive_login', 'sync', 'gdrive', 'ok', undefined, '已登入 Google Drive')
+      return res
+    } catch (err) {
       this.mapSyncError(err)
     }
   }

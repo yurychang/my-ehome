@@ -427,17 +427,23 @@ export class GitHubSyncProvider implements SyncProvider {
 // ============================================================================
 // 3. Google Drive Sync Provider (Google Drive v3 REST API)
 // ============================================================================
+/** 傳入被拒絕的憑證時必須換發新的憑證。 */
+export type GDriveTokenSource = (rejected?: string) => Promise<string>
+
 export class GoogleDriveSyncProvider implements SyncProvider {
   readonly kind = 'gdrive' as const
   readonly label: string
   readonly maxAssetBytes: number
   private cfg: SyncGDriveConfig
   private base: string
+  private getToken: GDriveTokenSource
 
-  constructor(cfg: SyncGDriveConfig, maxAssetBytes = 100 * 1024 * 1024) {
-    if (!cfg.accessToken?.trim()) {
-      throw new SyncProviderError('INVALID_CONFIG', 'Google Drive 同步需要存取憑證 (Access Token)', false)
+  constructor(cfg: SyncGDriveConfig, maxAssetBytes = 100 * 1024 * 1024, tokenSource?: GDriveTokenSource) {
+    const fixed = cfg.accessToken?.trim()
+    if (!fixed && !tokenSource) {
+      throw new SyncProviderError('INVALID_CONFIG', '請先登入 Google Drive', false)
     }
+    this.getToken = fixed ? async () => fixed : tokenSource!
     this.cfg = {
       ...cfg,
       folderId: (cfg.folderId || '').trim(),
@@ -452,13 +458,15 @@ export class GoogleDriveSyncProvider implements SyncProvider {
     method: string,
     path: string,
     opts?: { body?: Buffer | string; contentType?: string },
+    rejected?: string,
   ): Promise<{ status: number; buf: Buffer; json: any }> {
+    const token = await this.getToken(rejected)
     let res: Response
     try {
       res = await fetch(`${this.base}${path}`, {
         method,
         headers: {
-          authorization: `Bearer ${this.cfg.accessToken}`,
+          authorization: `Bearer ${token}`,
           ...(opts?.contentType ? { 'content-type': opts.contentType } : {}),
         },
         body: opts?.body ? (typeof opts.body === 'string' ? opts.body : new Uint8Array(opts.body)) : undefined,
@@ -478,13 +486,28 @@ export class GoogleDriveSyncProvider implements SyncProvider {
         json = JSON.parse(buf.toString('utf8'))
       } catch {}
     }
-    if (res.status === 401 || res.status === 403) {
-      throw new SyncProviderError('AUTH_FAILED', `Google Drive 驗證失敗或憑證已過期 (${res.status})`, false)
+    // 憑證可能提早失效，換發後重試一次
+    if (res.status === 401 && rejected === undefined) return this.req(method, path, opts, token)
+    if (res.status === 401) {
+      throw new SyncProviderError('AUTH_FAILED', 'Google Drive 登入已失效，請到「設定 → 同步」重新登入', false)
+    }
+    if (res.status === 403) {
+      const detail = json?.error?.message ? `: ${json.error.message}` : ''
+      throw new SyncProviderError('AUTH_FAILED', `Google Drive 拒絕存取 (403)${detail}`, false)
     }
     if (res.status >= 500 || res.status === 429) {
       throw new SyncProviderError('REMOTE_UNAVAILABLE', `Google Drive 服務暫時不可用 (${res.status})`, true)
     }
     return { status: res.status, buf, json }
+  }
+
+  async account(): Promise<{ id: string; name: string }> {
+    const res = await this.req('GET', '/drive/v3/about?fields=user(displayName,emailAddress,permissionId)')
+    const user = res.json?.user
+    if (!user?.permissionId) {
+      throw new SyncProviderError('GDRIVE_READ_ERROR', '無法取得 Google 帳號資訊，請重新登入', true)
+    }
+    return { id: String(user.permissionId), name: String(user.emailAddress || user.displayName || '') }
   }
 
   private async ensureFolderId(): Promise<string> {
@@ -641,7 +664,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
   }
 }
 
-export function createSyncProvider(cfg: SyncConfig): SyncProvider | null {
+export function createSyncProvider(cfg: SyncConfig, gdriveToken?: GDriveTokenSource): SyncProvider | null {
   if (cfg.provider === 'none') return null
   const maxBytes = cfg.maxAssetBytes
   if (cfg.provider === 'folder') {
@@ -654,7 +677,7 @@ export function createSyncProvider(cfg: SyncConfig): SyncProvider | null {
   }
   if (cfg.provider === 'gdrive') {
     if (!cfg.gdrive) throw new SyncProviderError('INVALID_CONFIG', '缺少 Google Drive 同步設定', false)
-    return new GoogleDriveSyncProvider(cfg.gdrive, maxBytes)
+    return new GoogleDriveSyncProvider(cfg.gdrive, maxBytes, gdriveToken)
   }
   throw new SyncProviderError('INVALID_CONFIG', `不支援的同步提供者: ${cfg.provider}`, false)
 }

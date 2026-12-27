@@ -36,6 +36,7 @@ import {
   type RecoveryPoint,
   type RevisionRecord,
   type SavedSearch,
+  type GDriveAuth,
   type SyncConfig,
   type SyncConflict,
   type SyncProviderKind,
@@ -550,6 +551,22 @@ export class LibraryStore {
 
   saveSyncConfig(cfg: SyncConfig) {
     atomic(join(this.dir, '.local', 'sync-config.json'), JSON.stringify(cfg, null, 2))
+  }
+
+  loadGDriveAuth(): GDriveAuth | null {
+    const file = join(this.dir, '.local', 'gdrive-auth.json')
+    if (!existsSync(file)) return null
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')) as GDriveAuth
+    } catch {
+      return null
+    }
+  }
+
+  saveGDriveAuth(auth: GDriveAuth | null) {
+    const file = join(this.dir, '.local', 'gdrive-auth.json')
+    if (auth) atomic(file, JSON.stringify(auth, null, 2))
+    else rmSync(file, { force: true })
   }
 
   loadSyncBase(): SyncBaseState {
