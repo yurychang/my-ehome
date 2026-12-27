@@ -220,6 +220,7 @@ function Rich({
     <div
       ref={ref}
       className="rich"
+      data-empty={!b.text && b.type === 'p' ? true : undefined}
       role="textbox"
       aria-label={types[b.type]}
       contentEditable

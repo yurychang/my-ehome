@@ -111,13 +111,11 @@ button.active:hover {
   background: var(--wash);
   font-weight: 600;
 }
-button.primary,
-button.new {
+button.primary {
   background: var(--ink);
   color: var(--paper);
 }
-button.primary:hover,
-button.new:hover {
+button.primary:hover {
   filter: brightness(1.1);
 }
 button.danger {
@@ -138,7 +136,7 @@ header {
   align-items: center;
 }
 .brand {
-  height: 45px;
+  height: 48px;
   flex: none;
   padding: 0 12px;
   gap: 8px;
@@ -149,16 +147,6 @@ header {
 .brand > svg {
   width: 22px;
   height: 22px;
-}
-.brand button.new {
-  margin-left: auto;
-  min-height: 25px;
-  width: 26px;
-  height: 25px;
-  padding: 3px;
-}
-.new svg {
-  stroke-width: 2.1;
 }
 .search {
   margin: 0 11px 7px;
@@ -199,7 +187,7 @@ nav {
   padding: 0 9px 16px;
 }
 nav section {
-  margin-top: 13px;
+  margin-top: 15px;
 }
 nav .sec,
 .node,
@@ -261,7 +249,7 @@ footer,
 }
 .node {
   border-radius: 6px;
-  min-height: 30px;
+  min-height: 32px;
   gap: 2px;
 }
 .node button {
@@ -328,13 +316,8 @@ footer {
   border-top: 1px solid var(--stroke);
   padding: 7px 9px;
 }
-.sample {
-  background: var(--accent);
+footer .badge {
   margin-left: auto;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  box-shadow: 0 0 0 1px var(--stroke);
 }
 .resizer {
   width: 6px;
@@ -350,6 +333,7 @@ footer {
   opacity: 0.25;
 }
 .work {
+  container: workspace / inline-size;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -358,7 +342,7 @@ footer {
 .work > header,
 .info header,
 .listing header {
-  height: 46px;
+  height: 48px;
   padding: 0 16px;
   color: var(--muted);
   gap: 3px;
@@ -427,7 +411,13 @@ header strong {
   color: var(--muted);
   margin: 14px 4px;
 }
+.info p {
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .info b {
+  margin-left: auto;
+  text-align: right;
   font-weight: 500;
   color: var(--txt);
 }
@@ -484,12 +474,12 @@ article {
   color: color-mix(in srgb, var(--muted) 75%, var(--paper));
 }
 .meta {
-  margin: 12px 0 23px;
+  margin: 6px 0 19px;
   color: var(--muted);
   font-size: 12.5px;
 }
-.meta button:last-child {
-  margin-left: -5px;
+.meta button:first-child:not(.tag) {
+  margin-left: -7px;
 }
 .meta svg {
   width: 14px;
@@ -646,7 +636,7 @@ td:focus-within {
   font-size: 13px;
 }
 .addBlock {
-  margin: 12px 0 0 -5px;
+  margin: 8px 0 0 -7px;
 }
 .childPage {
   width: 100%;
@@ -675,7 +665,7 @@ td:focus-within {
 }
 .options {
   width: 209px;
-  max-height: 350px;
+  max-height: min(350px, 95vh);
 }
 .options button {
   width: 100%;
@@ -760,7 +750,8 @@ select {
   box-shadow: 0 1px 4px var(--shade);
 }
 .palette {
-  gap: 16px;
+  gap: 14px;
+  flex-wrap: wrap;
   padding: 5px;
 }
 .palette button {
@@ -978,15 +969,29 @@ mark[data-private] {
   font-weight: 500;
 }
 .wideDialog {
-  width: min(720px, 94vw);
+  width: min(890px, 94vw);
+  height: min(680px, 86vh);
   max-height: 86vh;
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  padding: 0;
+  overflow: hidden;
 }
 .tabs {
-  margin-bottom: 12px;
+  margin: 0;
+  border-radius: 0;
+  flex-direction: column;
+  align-items: stretch;
+  overflow: auto;
+  padding: 14px 10px;
+  border-right: 1px solid var(--stroke);
 }
 .tabs button {
   white-space: nowrap;
-  padding: 6px 10px;
+  flex: none;
+  justify-content: flex-start;
+  padding: 8px 10px;
   font-size: 12.5px;
 }
 .adminPane {
@@ -1181,40 +1186,80 @@ mark[data-private] {
   flex: none;
   white-space: nowrap;
 }
-.tabs {
-  flex-wrap: wrap;
-}
+
 /* Phase 4: Tabs, Split View, Rich Media, Advanced Image, Structured Table, Quick Note, Page Personalization */
-.tabsBar {
+.tabStrip, .tabsBar {
   display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
   align-items: center;
-  gap: 4px;
-  padding: 4px 12px;
-  border-bottom: 1px solid var(--stroke);
-  background: var(--side);
+}
+.tabStrip {
+  margin-inline: 6px;
+}
+.tabsBar {
   overflow-x: auto;
-  flex: none;
+  scrollbar-width: none;
 }
 .tabChip {
-  display: inline-flex;
+  display: flex;
+  flex: 0 1 152px;
+  min-width: 0;
+  height: 100%;
   align-items: center;
-  border-radius: 6px;
-  background: transparent;
-  border: 1px solid transparent;
-  font-size: 12.5px;
-  max-width: 190px;
+  padding: 2px 5px 0;
+  border-bottom: 2px solid transparent;
+  font-size: 13px;
+  max-width: min(180px, 100%);
 }
 .tabChip.active {
-  background: var(--paper);
-  border-color: var(--stroke);
+  background: transparent;
+  border-color: var(--ink);
+}
+.tabChip:hover {
+  background: var(--hover);
+}
+.tabPicker, .splitPicker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px;
+  border-radius: 5px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.tabPicker:hover, .splitPicker:hover {
+  background: var(--hover);
+}
+.tabPicker:focus-within, .splitPicker:focus-within {
+  outline: 2px solid var(--ink);
+}
+.tabPicker svg, .splitPicker svg {
+  width: 15px;
+  height: 15px;
+}
+.tabPicker select, .splitPicker select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
 }
 .tabLabel {
+  display: block;
+  flex: 1;
+  text-align: left;
   padding: 4px 8px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tabClose {
+  flex: none;
   padding: 2px 5px;
   color: var(--muted);
 }
@@ -1234,7 +1279,7 @@ mark[data-private] {
 .splitWorkspace {
   flex: 1;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   min-height: 0;
   overflow: hidden;
 }
@@ -1258,21 +1303,59 @@ mark[data-private] {
 .splitPaneBody {
   flex: 1;
   overflow: auto;
-  padding: 18px 24px 60px;
+  padding: 0;
+}
+main {
+  position: relative;
 }
 .pageCover {
-  height: 124px;
-  width: 100%;
-  flex: none;
+  position: absolute;
+  inset: 0 0 auto;
+  height: clamp(70px, 12vh, 140px);
+  pointer-events: none;
+  mask-image: linear-gradient(black, transparent 85%);
+}
+.titleRow {
+  position: relative;
+}
+.title:not(:focus) {
+  text-overflow: ellipsis;
 }
 .pageIcon {
-  font-size: 40px;
-  line-height: 1.1;
-  margin-bottom: 6px;
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 9px);
+  transform: translateY(-50%);
+  font-size: 27px;
+  line-height: 1;
+}
+.styleTrigger {
+  anchor-name: --style-trigger;
+}
+article:has(#pageStyle:popover-open) .styleTrigger {
+  background: var(--wash);
+  color: var(--ink);
+}
+#pageStyle {
+  position: fixed;
+  position-anchor: --style-trigger;
+  inset: auto;
+  top: clamp(8px, anchor(bottom), max(8px, 100vh - 280px));
+  left: clamp(8px, anchor(left), 100vw - 354px);
+  width: min(340px, 100vw - 16px);
+  max-height: calc(100vh - 16px);
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--txt);
+  box-shadow: 0 6px 24px var(--shade);
+  font-family: 'Segoe UI', 'Microsoft JhengHei UI', sans-serif;
 }
 article.fullWidth {
-  max-width: 100%;
-  padding-inline: 28px;
+  width: 100%;
+  padding-inline: 54px;
 }
 .font-serif {
   font-family: 'Noto Serif TC', Georgia, serif;
@@ -1287,16 +1370,10 @@ article.fullWidth {
   font-size: 17px;
 }
 .pageStyleBar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-  padding: 8px 10px;
-  margin: 8px 0 12px;
-  border-radius: 8px;
-  background: var(--side);
-  border: 1px solid var(--stroke);
-  font-size: 12.5px;
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  font-size: 13px;
 }
 .iconChoices {
   display: inline-flex;
@@ -1617,4 +1694,284 @@ article.fullWidth {
 }
 .dangerText {
   color: var(--danger);
+}
+
+/* 筆記導覽與書寫區 */
+nav > .wide, footer .wide {
+  color: var(--txt);
+  min-height: 32px;
+}
+nav > .wide svg, footer .wide svg {
+  color: var(--muted);
+}
+nav .sec > button[aria-expanded] {
+  font-size: 12px;
+  font-weight: 600;
+}
+.treeIcon {
+  flex: none;
+}
+.work > header > button {
+  flex: none;
+}
+.work > header button[aria-pressed="true"], .wide.active {
+  background: var(--wash);
+  color: var(--ink);
+}
+.quickAction {
+  font-size: 13px;
+  color: var(--txt);
+  background: var(--side);
+  margin-inline: 4px;
+}
+.quickAction svg {
+  color: var(--ink);
+}
+.crumbs button:last-child {
+  flex-shrink: .5;
+}
+.noteMenu {
+  max-height: min(420px, 100vh - 12px);
+}
+.noteMenu hr {
+  margin: 4px 0;
+}
+.listing header, .info header {
+  background: var(--paper);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.rich[data-empty]:is(:focus, .block:only-of-type > .rich)::before {
+  content: '開始輸入，或按 / 插入區塊';
+  position: absolute;
+  color: var(--muted);
+  pointer-events: none;
+  font-size: 15px;
+  user-select: none;
+}
+.size-sm .block.p, .size-sm .block:is(.check, .bullet, .number, .quote) {
+  font-size: 14px;
+}
+.size-lg .block.p, .size-lg .block:is(.check, .bullet, .number, .quote) {
+  font-size: 18px;
+}
+.splitWorkspace article {
+  padding: 30px 22px 80px 52px;
+}
+.splitWorkspace .title {
+  font-size: 26px;
+}
+
+.splitPaneBody .title {
+  margin-bottom: 20px;
+}
+.iconChoices, .propRow, .propAddRow, .embedHead, .embedActions {
+  flex-wrap: wrap;
+}
+.pageStyleBar select, .propRow > *, .propAddRow > * {
+  max-width: 100%;
+}
+@container workspace (max-width: 740px) {
+  .quickAction span, .syncPill span, .status, .crumbs button:not(:last-child), .crumbs button svg {
+    display: none;
+  }
+  .work > header {
+    gap: 1px;
+    padding-inline: 6px;
+  }
+  .work > header .pill {
+    font-size: 0;
+    gap: 0;
+    margin: 0;
+    padding: 5px;
+  }
+  .quickAction {
+    background: transparent;
+    margin: 0;
+  }
+}
+@container workspace (max-width: 615px) {
+  .splitWorkspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+  .splitPane {
+    border-left: none;
+    border-top: 1px solid var(--stroke);
+  }
+  .work > header {
+    height: 44px;
+  }
+  .work > header > button {
+    padding-inline: 5px;
+  }
+  .crumbs {
+    min-width: 0;
+  }
+  .splitWorkspace .pageCover { height: 36px; }
+  .splitWorkspace article {
+    padding-top: 14px;
+  }
+  .pageIcon { font-size: 22px; }
+  .title, .splitWorkspace .title {
+    font-size: 24px;
+  }
+  article, article.fullWidth {
+    padding-inline: 50px 16px;
+  }
+}
+@container workspace (max-width: 340px) {
+  .rich[data-empty]::before {
+    content: '輸入文字或按 /';
+  }
+}
+
+/* 設定與搜尋 */
+.overlay:has(.wideDialog) {
+  padding: 0;
+  place-items: center;
+}
+.wideDialog > header {
+  grid-column: 1 / -1;
+  border-bottom: 1px solid var(--stroke);
+  padding: 12px 18px;
+  margin: 0;
+}
+.settingsBody {
+  overflow: auto;
+  padding: 18px 24px 28px;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+}
+.settingsBody > h3:first-child {
+  margin-top: 0;
+}
+.settingsBody .setting {
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.settingsBody .setting select, .settingsBody .row {
+  max-width: 100%;
+  min-width: 0;
+}
+.dialog[aria-label="搜尋"] {
+  width: min(620px, 92vw);
+}
+.searchCaption {
+  display: flex;
+  margin: 16px 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+#searchResults {
+  margin-top: 4px;
+}
+#searchResults > button {
+  padding: 8px 10px;
+}
+#searchResults > button[aria-selected="true"] {
+  background: var(--wash);
+  color: var(--ink);
+}
+@media (max-width: 730px) {
+  .wideDialog {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+  .tabs {
+    flex-direction: row;
+    flex-wrap: wrap;
+    padding: 6px;
+  }
+  .tabs button {
+    flex: 1 1 30%;
+    justify-content: center;
+  }
+  .settingsBody {
+    padding: 14px;
+  }
+  .dialog .row {
+    flex-wrap: wrap;
+  }
+  .dialog .row > select, .dialog .row > input {
+    flex-basis: 125px;
+  }
+}
+.styleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.iconChoices button {
+  padding: 3px;
+}
+.coverChoice {
+  width: 36px;
+  min-height: 23px;
+}
+.coverChoice[aria-pressed="true"] {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.quickStandalone {
+  width: 100%;
+  overflow: auto;
+}
+.quickStandalone > * {
+  flex: none;
+}
+.quickStandalone .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.quickStandalone .row input:not([hidden]) {
+  flex: 1;
+  background: var(--raw);
+  padding: 7px 10px;
+  border: 1px solid var(--stroke);
+  border-radius: 6px;
+}
+.quickStandalone .row select {
+  width: 40%;
+}
+.quickStandalone input:focus, .quickTextarea:focus {
+  outline: 1px solid var(--ink);
+}
+.quickTextarea {
+  background: var(--paper);
+  font-size: 16px;
+  line-height: 1.65;
+}
+.quickStandalone .quickTextarea {
+  flex: 1 0 110px;
+}
+.dialog[aria-label="快速記事"], .dialog[aria-label="範本"] {
+  width: min(580px, 94vw);
+}
+.primary kbd {
+  color: inherit;
+}
+.dialog[aria-label="範本"] .itemCard, .settingsBody .itemCard {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+@container workspace (max-width: 615px) {
+  .splitWorkspace .blocks {
+    min-height: 0;
+  }
+  .splitWorkspace article {
+    padding-bottom: 22px;
+  }
+  .splitPaneBody {
+    scrollbar-width: thin;
+  }
+}
+.quickStandalone input::placeholder, .quickTextarea::placeholder, .dialog input::placeholder {
+  color: var(--muted);
+}
+.noteMenu button {
+  padding-block: 5px;
 }

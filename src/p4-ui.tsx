@@ -43,11 +43,13 @@ const EMPTY_DRAFT: QuickNoteDraft = {
 export function QuickNotePane({
   items,
   standalone = false,
+  privacyMode = false,
   onCommitted,
   onClose,
 }: {
   items: Entry[]
   standalone?: boolean
+  privacyMode?: boolean
   onCommitted?: (lib: Library, entryId: string) => void
   onClose?: () => void
 }) {
@@ -77,6 +79,7 @@ export function QuickNotePane({
   }, [])
 
   const updateDraft = (patch: Partial<QuickNoteDraft>) => {
+    setStatusMsg('')
     setDraft((prev) => {
       const next = { ...prev, ...patch, updatedAt: Date.now() }
       clearTimeout(saveTimer.current)
@@ -180,7 +183,7 @@ export function QuickNotePane({
         }
       }}
       onKeyDown={(e) => {
-        if (e.ctrlKey && e.key === 'Enter') {
+        if (!e.nativeEvent.isComposing && e.ctrlKey && e.key === 'Enter') {
           e.preventDefault()
           void commit()
         }
@@ -192,7 +195,7 @@ export function QuickNotePane({
             <Zap className="tinyIcon" />
             快速記事
           </strong>
-          <small>Ctrl+Enter 儲存關閉 · 意外關閉保留草稿</small>
+          <small>關閉視窗會保留草稿</small>
         </div>
       )}
 
@@ -232,7 +235,7 @@ export function QuickNotePane({
             <option value="">根目錄</option>
             {folders.map((f) => (
               <option key={f.id} value={f.id}>
-                {label(f)}
+                {label(f, privacyMode)}
               </option>
             ))}
           </select>
@@ -245,7 +248,7 @@ export function QuickNotePane({
         >
           {notes.map((x) => (
             <option key={x.id} value={x.id}>
-              {label(x)}
+              {label(x, privacyMode)}
             </option>
           ))}
         </select>
@@ -256,7 +259,7 @@ export function QuickNotePane({
         className="quickTextarea"
         autoFocus
         rows={6}
-        placeholder="輸入快速記事，可貼上圖片或拖入檔案…（Ctrl+Enter 儲存關閉）"
+        placeholder="寫下想法、貼上圖片或拖入檔案…"
         value={draft.text}
         onChange={(e) => updateDraft({ text: e.target.value })}
       />
@@ -267,7 +270,7 @@ export function QuickNotePane({
           value={tagInput}
           onChange={(e) => setTagInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && tagInput.trim()) {
+            if (!e.nativeEvent.isComposing && e.key === 'Enter' && tagInput.trim()) {
               e.preventDefault()
               const t = tagInput.trim().replace(/^#/, '')
               if (!draft.tags.includes(t)) updateDraft({ tags: [...draft.tags, t] })
@@ -339,9 +342,10 @@ export function QuickNotePane({
         <button
           type="button"
           onClick={async () => {
+            clearTimeout(saveTimer.current)
             await home.quickDraftClear()
             setDraft(EMPTY_DRAFT)
-            setStatusMsg('已清空草稿')
+            setStatusMsg('')
           }}
         >
           清空草稿
@@ -360,7 +364,7 @@ export function QuickNotePane({
           )}
           <button type="button" className="primary" onClick={() => void commit()}>
             <Check />
-            儲存關閉 (Ctrl+Enter)
+            儲存 <kbd>Ctrl Enter</kbd>
           </button>
         </div>
       </div>
@@ -369,6 +373,7 @@ export function QuickNotePane({
 }
 
 export function CompoundSearchBox({
+  recent,
   items,
   tags,
   privacyMode,
@@ -382,6 +387,7 @@ export function CompoundSearchBox({
   pathOf,
   flush,
 }: {
+  recent: string[]
   items: Entry[]
   tags: string[]
   privacyMode: boolean
@@ -400,6 +406,9 @@ export function CompoundSearchBox({
   const [filter, setFilter] = useState<CompoundSearchFilter>({})
   const [saveName, setSaveName] = useState('')
   const [searching, setSearching] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [cursor, setCursor] = useState(0)
+  const resultList = useRef<HTMLDivElement>(null)
   const live = items.filter((x) => !x.deletedAt)
   const folders = live.filter((x) => x.folder)
 
@@ -414,12 +423,15 @@ export function CompoundSearchBox({
 
   useEffect(() => {
     let cancel = false
+    setCursor(0)
+    setFailed(false)
     const run = async () => {
       if (!query.trim() && !hasFilter) {
         setHits([])
         setSearching(false)
         return
       }
+      setHits([])
       setSearching(true)
       try {
         await flush().catch(() => {})
@@ -428,7 +440,7 @@ export function CompoundSearchBox({
           : await home.search(query.trim())
         if (!cancel) setHits(res)
       } catch {
-        if (!cancel) setHits([])
+        if (!cancel) setFailed(true)
       } finally {
         if (!cancel) setSearching(false)
       }
@@ -439,16 +451,34 @@ export function CompoundSearchBox({
     }
   }, [query, JSON.stringify(filter)])
 
+  const browsing = !query.trim() && !hasFilter
+  const rows: Hit[] = (browsing
+    ? recent.slice(0, 8).map(id => ({ id, block: '', snippet: '' }))
+    : hits).filter(h => live.some(x => x.id === h.id))
+  useEffect(() => {
+    resultList.current?.children[cursor]?.scrollIntoView({ block: 'nearest' })
+  }, [cursor])
+
   return (
     <>
       <div className="row" style={{ marginBottom: 8 }}>
         <input
-          placeholder="搜尋正文、標籤、檔名或 OCR（支援 AND / OR / NOT）"
+          placeholder="搜尋正文、標籤、檔名或 OCR"
+          aria-label="搜尋筆記"
+          role="combobox"
+          aria-controls="searchResults"
+          aria-expanded={rows.length > 0}
+          aria-activedescendant={rows[cursor] ? 'hit-' + cursor : undefined}
           autoFocus
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && hits[0]) onHit(hits[0])
+            if (e.nativeEvent.isComposing || !rows.length) return
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault()
+              setCursor((cursor + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length)
+            }
+            if (e.key === 'Enter' && rows[cursor]) onHit(rows[cursor])
           }}
         />
         <button
@@ -456,12 +486,13 @@ export function CompoundSearchBox({
           title="複合條件篩選"
           onClick={() => setShowFilters((v) => !v)}
         >
-          <SlidersHorizontal />
+          <SlidersHorizontal />篩選
         </button>
       </div>
 
       {showFilters && (
         <div className="compoundFilterBox">
+          <small>可用 AND、OR、NOT 組合關鍵字</small>
           <div className="row">
             <select
               aria-label="篩選資料夾"
@@ -583,7 +614,9 @@ export function CompoundSearchBox({
         </div>
       )}
 
-      {(query.trim() || hasFilter) && !searching && !hits.length && (
+      {searching && <small role="status">搜尋中…</small>}
+      {failed && <p role="alert">搜尋失敗，請確認核心服務是否已啟動。</p>}
+      {!browsing && !searching && !failed && !rows.length && (
         <div className="setting">
           <span>找不到相符內容</span>
           <button
@@ -596,15 +629,19 @@ export function CompoundSearchBox({
           </button>
         </div>
       )}
-      <div className="results">
-        {hits.map((h) => {
+      {!!rows.length && <div className="searchCaption">
+        {browsing ? '最近開啟' : '搜尋結果'}
+        <kbd>↑ ↓ 選擇　Enter 開啟</kbd>
+      </div>}
+      <div className="results" id="searchResults" role="listbox" aria-label="筆記" ref={resultList}>
+        {rows.map((h, index) => {
           const matchedNote = live.find((x) => x.id === h.id)
           if (!matchedNote) return null
           const maskedSnippet = privacyMode && (h.hasPrivate || matchedNote.private)
           return (
-            <button key={h.id + h.block} onClick={() => onHit(h)}>
+            <button key={h.id + h.block} role="option" aria-selected={index === cursor} id={'hit-' + index} onClick={() => onHit(h)}>
               <strong>{label(matchedNote, privacyMode)}</strong>
-              <small>
+              {!browsing && <small>
                 {maskedSnippet
                   ? '████████（私密內容已遮蔽）'
                   : h.block
@@ -612,7 +649,7 @@ export function CompoundSearchBox({
                     : pathOf(matchedNote)
                         .map((x) => label(x, privacyMode))
                         .join(' / ')}
-              </small>
+              </small>}
             </button>
           )
         })}
@@ -880,88 +917,97 @@ export function PageStyleControls({
   const m = meta || {}
   return (
     <div className="pageStyleBar">
-      <button
-        onClick={() =>
-          onChange({
-            ...m,
-            icon: m.icon ? '' : ICON_PRESETS[0],
-          })
-        }
-      >
-        {m.icon ? '移除圖示' : '加入圖示'}
-      </button>
-      {m.icon && (
-        <div className="iconChoices">
-          {ICON_PRESETS.map((ic) => (
-            <button
-              key={ic}
-              className={m.icon === ic ? 'active' : ''}
-              onClick={() => onChange({ ...m, icon: ic })}
-            >
-              {ic}
-            </button>
-          ))}
-        </div>
-      )}
-      <button
-        onClick={() =>
-          onChange({
-            ...m,
-            cover: m.cover ? null : { type: 'color', value: COVER_PRESETS[0] },
-          })
-        }
-      >
-        {m.cover ? '移除封面' : '加入封面'}
-      </button>
-      {m.cover && (
+      <div className="styleRow">
         <button
-          onClick={() => {
-            const idx = COVER_PRESETS.indexOf(m.cover!.value)
+          onClick={() =>
             onChange({
               ...m,
-              cover: { type: 'color', value: COVER_PRESETS[(idx + 1) % COVER_PRESETS.length] },
+              icon: m.icon ? '' : ICON_PRESETS[0],
             })
-          }}
+          }
         >
-          切換封面色
+          {m.icon ? '移除圖示' : '加入圖示'}
         </button>
-      )}
-      <button
-        className={m.showToc ? 'active' : ''}
-        onClick={() => onChange({ ...m, showToc: !m.showToc })}
-      >
-        目錄
-      </button>
-      <button
-        className={m.showProperties ? 'active' : ''}
-        onClick={() => onChange({ ...m, showProperties: !m.showProperties })}
-      >
-        屬性
-      </button>
-      <button
-        className={m.fullWidth ? 'active' : ''}
-        onClick={() => onChange({ ...m, fullWidth: !m.fullWidth })}
-      >
-        全寬
-      </button>
-      <select
-        aria-label="頁面字型"
-        value={m.font || 'sans'}
-        onChange={(e) => onChange({ ...m, font: e.target.value as PageMeta['font'] })}
-      >
-        <option value="sans">預設黑體</option>
-        <option value="serif">明體襯線</option>
-        <option value="mono">等寬字體</option>
-      </select>
-      <select
-        aria-label="頁面字級"
-        value={m.fontSize || 'md'}
-        onChange={(e) => onChange({ ...m, fontSize: e.target.value as PageMeta['fontSize'] })}
-      >
-        <option value="sm">小字</option>
-        <option value="md">中字</option>
-        <option value="lg">大字</option>
-      </select>
+        {m.icon && (
+          <div className="iconChoices">
+            {ICON_PRESETS.map((ic) => (
+              <button
+                key={ic}
+                className={m.icon === ic ? 'active' : ''}
+                onClick={() => onChange({ ...m, icon: ic })}
+              >
+                {ic}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="styleRow">
+        <button
+          onClick={() =>
+            onChange({
+              ...m,
+              cover: m.cover ? null : { type: 'color', value: COVER_PRESETS[0] },
+            })
+          }
+        >
+          {m.cover ? '移除封面' : '加入封面'}
+        </button>
+        {m.cover &&
+          COVER_PRESETS.map((value, i) => (
+            <button
+              key={value}
+              className="coverChoice"
+              aria-label={['陶土', '松綠', '靛藍', '麥黃'][i] + '封面'}
+              aria-pressed={m.cover?.value === value}
+              style={{ background: value }}
+              onClick={() => onChange({ ...m, cover: { type: 'color', value } })}
+            />
+          ))}
+      </div>
+      <div className="styleRow">
+        <button
+          aria-pressed={!!m.showToc}
+          className={m.showToc ? 'active' : ''}
+          onClick={() => onChange({ ...m, showToc: !m.showToc })}
+        >
+          目錄
+        </button>
+        <button
+          aria-pressed={!!m.showProperties}
+          className={m.showProperties ? 'active' : ''}
+          onClick={() => onChange({ ...m, showProperties: !m.showProperties })}
+        >
+          屬性
+        </button>
+        <button
+          aria-pressed={!!m.fullWidth}
+          className={m.fullWidth ? 'active' : ''}
+          onClick={() => onChange({ ...m, fullWidth: !m.fullWidth })}
+        >
+          全寬
+        </button>
+      </div>
+      <div className="styleRow">
+        <select
+          aria-label="頁面字型"
+          value={m.font || 'sans'}
+          onChange={(e) => onChange({ ...m, font: e.target.value as PageMeta['font'] })}
+        >
+          <option value="sans">預設黑體</option>
+          <option value="serif">明體襯線</option>
+          <option value="mono">等寬字體</option>
+        </select>
+        <select
+          aria-label="頁面字級"
+          value={m.fontSize || 'md'}
+          onChange={(e) => onChange({ ...m, fontSize: e.target.value as PageMeta['fontSize'] })}
+        >
+          <option value="sm">小字</option>
+          <option value="md">中字</option>
+          <option value="lg">大字</option>
+        </select>
+      </div>
     </div>
   )
 }

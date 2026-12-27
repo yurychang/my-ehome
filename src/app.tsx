@@ -122,6 +122,9 @@ const roleLabels: Record<RoleTemplate, string> = {
 const when = (t: number) =>
   new Date(t).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' })
 
+const shortTime = (t: number) =>
+  new Date(t).toLocaleString('zh-TW', { dateStyle: 'short', timeStyle: 'short', hour12: false })
+
 function themeColor(hex: string, dark: boolean) {
   let rgb = hex.match(/[0-9a-f]{2}/gi)!.map((v) => parseInt(v, 16))
   function luminance() {
@@ -179,7 +182,6 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([])
   const [templates, setTemplates] = useState<TemplateItem[]>([])
   const [backlinks, setBacklinks] = useState<BacklinkItem[]>([])
-  const [showPageStyle, setShowPageStyle] = useState(false)
   const [mergeFromTag, setMergeFromTag] = useState('')
   const [mergeToTag, setMergeToTag] = useState('')
   const [standaloneCurrent, setStandaloneCurrent] = useState(standaloneNoteId || '')
@@ -204,6 +206,23 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     target = get(subject),
     ctx = get(menu?.id || '')
   const openTabs = (p.openTabs || []).filter((id) => Boolean(get(id)))
+  if (n && !openTabs.includes(n.id)) openTabs.push(n.id)
+  const tabStrip = useRef<HTMLDivElement>(null)
+  const [tabWidth, setTabWidth] = useState(0)
+  const showTabs = !standaloneNoteId && openTabs.length > 1
+  useEffect(() => {
+    const strip = tabStrip.current
+    if (!strip) return
+    const observer = new ResizeObserver(() => setTabWidth(strip.clientWidth))
+    observer.observe(strip)
+    setTabWidth(strip.clientWidth)
+    return () => observer.disconnect()
+  }, [showTabs])
+  // 只顯示完整分頁，標題變長時不改變其他分頁的位置。
+  const tabsOverflow = openTabs.length * 104 > tabWidth
+  const capacity = Math.max(1, Math.floor((tabWidth - (tabsOverflow ? 25 : 0)) / 104))
+  const firstTab = Math.max(0, Math.min(openTabs.length - capacity, Math.floor(openTabs.indexOf(activeId) / capacity) * capacity))
+  const visibleTabs = openTabs.slice(firstTab, firstTab + capacity)
   const dark = p.mode === 'system' ? systemDark : p.mode === 'dark'
   const tags = [...new Set(live.flatMap((x) => x.tags))].sort()
   const children = (id: string) => sorted(activeLive.filter((x) => x.parent === id))
@@ -363,6 +382,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       return
     }
     const existingTabs = (pr.openTabs || []).filter((tid) => all.some((x) => x.id === tid && !x.deletedAt))
+    if (pr.current && !existingTabs.includes(pr.current) && all.some(x => x.id === pr.current && !x.deletedAt))
+      existingTabs.push(pr.current)
     const nextTabs = existingTabs.includes(id)
       ? existingTabs
       : [...existingTabs, id].slice(-8)
@@ -372,7 +393,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         ...pr,
         current: id,
         openTabs: nextTabs,
-        recent: [id, ...pr.recent.filter((i) => i !== id)].slice(0, 25),
+        recent: [...new Set([id, pr.current, ...pr.recent].filter(Boolean))].slice(0, 25),
         collapsed: pr.collapsed.filter((k) => !path(a).some((x) => x.id === k && k !== id)),
         hideDone: bid ? false : pr.hideDone,
       },
@@ -407,7 +428,10 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     } else {
       go(x.id, '', nextItems)
       show('')
-      requestAnimationFrame(() => document.querySelector<HTMLElement>('.rich')?.focus())
+      requestAnimationFrame(() => {
+        if (document.querySelector('.dialog') || document.activeElement?.matches('input, textarea, [contenteditable]')) return
+        document.querySelector<HTMLElement>('main .rich')?.focus()
+      })
     }
   }
 
@@ -465,7 +489,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   }
 
   function context(id: string, x: number, y: number) {
-    menuSet({ id, x: Math.min(innerWidth - 216, x), y: Math.min(innerHeight - 360, y) })
+    menuSet({ id, x: Math.min(innerWidth - 216, x), y: Math.max(6, Math.min(innerHeight - 426, y)) })
   }
 
   useEffect(() => {
@@ -560,7 +584,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   function tree(x: Entry, depth = 0): ReactNode {
     const kids = children(x.id),
       expanded = !p.collapsed.includes(x.id),
-      active = x.folder ? panel === x.id : !panel && p.current === x.id
+      active = x.folder ? panel === x.id : activeId === x.id
     return (
       <div key={x.id} className="branch">
         <div
@@ -603,7 +627,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             <span className="spacer" />
           )}
           <button className="grow" title={label(x, privacyMode)} onClick={() => go(x.id)}>
-            {x.folder ? <Folder className="folderIcon" /> : <FileText />}
+            {x.folder ? <Folder className="folderIcon" /> : x.pageMeta?.icon && !(privacyMode && x.private) ? <span className="treeIcon">{x.pageMeta.icon}</span> : <FileText />}
             <span>{label(x, privacyMode)}</span>
             {x.private && <Shield className="tinyIcon" />}
             {x.locked && <Lock className="tinyIcon" />}
@@ -624,6 +648,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         )}
       </div>
     )
+  }
+
+  function openTemplates() {
+    open('範本')
+    void refreshAdminData()
   }
 
   function section(key: string, icon: ReactNode, body: ReactNode, action?: ReactNode) {
@@ -672,23 +701,19 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               <path fill="white" d="m16 16 9-4v11l-9 4Z" />
             </svg>{' '}
             My EHome
-            <button
-              className="new"
-              title="新增筆記 (Ctrl+N)"
-              aria-label="新增筆記"
-              onClick={() => add(folder?.id)}
-            >
-              <Plus />
-            </button>
           </header>
           <button className="search" onClick={() => open('搜尋')}>
             <Search />
             搜尋筆記<kbd>Ctrl K</kbd>
           </button>
           <nav>
-            <button className="wide" onClick={() => show('最近開啟')}>
+            <button className={panel === '最近開啟' ? 'wide active' : 'wide'} onClick={() => show(panel === '最近開啟' ? '' : '最近開啟')}>
               <Clock3 />
               最近開啟
+            </button>
+            <button className="wide" onClick={openTemplates}>
+              <LayoutTemplate />
+              範本
             </button>
             {archivedItems.length > 0 && (
               <button
@@ -700,13 +725,13 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 <small>{archivedItems.length}</small>
               </button>
             )}
-            {section(
+            {activeLive.some((x) => x.fav) && section(
               '我的最愛',
               <Star />,
               activeLive
                 .filter((x) => x.fav)
                 .map((x) => (
-                  <button className="wide favorite" key={x.id} onClick={() => go(x.id)}>
+                  <button className="wide favorite" key={x.id} title={label(x, privacyMode)} onClick={() => go(x.id)}>
                     <FileText />
                     <span>{label(x, privacyMode)}</span>
                   </button>
@@ -716,9 +741,14 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               '筆記',
               <NotebookPen />,
               children('').map((x) => tree(x)),
-              <button title="新增資料夾" onClick={() => open('新增資料夾', '')}>
-                <FolderPlus />
-              </button>,
+              <>
+                <button title="新增資料夾" onClick={() => open('新增資料夾', '')}>
+                  <FolderPlus />
+                </button>
+                <button title="新增筆記 (Ctrl+N)" aria-label="新增筆記" onClick={() => add(folder?.id)}>
+                  <Plus />
+                </button>
+              </>,
             )}
             {section(
               '標籤',
@@ -756,7 +786,6 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               {(unreadCount > 0 || pendingBatches.length > 0) && (
                 <span className="badge">{unreadCount || pendingBatches.length}</span>
               )}
-              <span className="sample" />
             </button>
           </footer>
           <div
@@ -822,7 +851,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           <button title="切換側邊欄" onClick={() => side(!sidebar)}>
             <PanelLeft />
           </button>
-          <button title="摘要列表" onClick={() => show(panel ? '' : n?.parent || 'all')}>
+          <button aria-pressed={!!panel && panel !== '資訊'} title="摘要列表" onClick={() => show(panel && panel !== '資訊' ? '' : n?.parent || 'all')}>
             <List />
           </button>
           {!sidebar && (
@@ -833,22 +862,84 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               <button title="新增筆記" onClick={() => add()}>
                 <Plus />
               </button>
-              <button title="設定" onClick={() => open('設定')}>
-                <Settings />
-              </button>
             </>
           )}
-          <div className="crumbs">
-            {n &&
-              path(n)
-                .slice(-3)
-                .map((x) => (
-                  <button key={x.id} onClick={() => go(x.id)}>
-                    {x !== n && <ChevronRight />}
-                    <span>{label(x, privacyMode)}</span>
-                  </button>
-                ))}
-          </div>
+          {showTabs ? (
+            <div className="tabStrip" ref={tabStrip}>
+              <div className="tabsBar" role="tablist" aria-label="開啟的分頁">
+                {visibleTabs.map((tid) => {
+                  const tabNote = get(tid)
+                  if (!tabNote) return null
+                  return (
+                    <div
+                      key={tid}
+                      className={'tabChip' + (tid === n?.id ? ' active' : '')}
+                      role="tab"
+                      aria-selected={tid === n?.id}
+                    >
+                      <button
+                        className="tabLabel"
+                        title={path(tabNote)
+                          .map((x) => label(x, privacyMode))
+                          .join(' / ')}
+                        onClick={() => go(tid)}
+                      >
+                        {tabNote.pageMeta?.icon && !(privacyMode && tabNote.private)
+                          ? `${tabNote.pageMeta.icon} `
+                          : ''}
+                        {label(tabNote, privacyMode)}
+                      </button>
+                      <button
+                        className="tabClose"
+                        title="關閉分頁"
+                        aria-label={'關閉分頁 ' + label(tabNote, privacyMode)}
+                        onClick={() => {
+                          const nextTabs = openTabs.filter((x) => x !== tid)
+                          const nextCurrent =
+                            tid === n?.id
+                              ? nextTabs[Math.min(openTabs.indexOf(tid), nextTabs.length - 1)] ||
+                                ''
+                              : p.current
+                          prefs({ openTabs: nextTabs, current: nextCurrent })
+                        }}
+                      >
+                        <X />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+
+              {tabsOverflow && (
+                <label className="tabPicker" title="切換分頁">
+                  <ChevronDown />
+                  <select
+                    aria-label="切換分頁"
+                    value={activeId}
+                    onChange={(e) => go(e.target.value)}
+                  >
+                    {openTabs.map((tid) => (
+                      <option key={tid} value={tid}>
+                        {label(get(tid)!, privacyMode)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          ) : (
+            <div className="crumbs">
+              {n &&
+                path(n)
+                  .slice(-3, -1)
+                  .map((x, index) => (
+                    <button key={x.id} onClick={() => go(x.id)}>
+                      {index > 0 && <ChevronRight />}
+                      <span>{label(x, privacyMode)}</span>
+                    </button>
+                  ))}
+            </div>
+          )}
           {n?.locked && (
             <span className="pill" title="已鎖定，Agent 無法修改或刪除">
               <Lock />
@@ -862,7 +953,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             </span>
           )}
           {n?.archived && (
-            <span className="pill">
+            <span className="pill" title="已封存">
               <Archive />
               封存
             </span>
@@ -925,25 +1016,18 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             </button>
           )}
           <button
+            className="quickAction"
             title="快速記事（保留草稿，Ctrl+Enter 儲存）"
             onClick={() => open('快速記事')}
           >
-            <Zap />
-          </button>
-          <button
-            title="範本"
-            onClick={() => {
-              open('範本')
-              void refreshAdminData()
-            }}
-          >
-            <LayoutTemplate />
+            <Zap /><span>快速記事</span>
           </button>
           {n && (
             <>
               <button
+                aria-pressed={!!splitNote}
                 className={splitNote ? 'active' : ''}
-                title={splitNote ? '關閉左右分割' : '左右分割檢視'}
+                title={splitNote ? '關閉分割檢視' : '分割檢視（左右分割或上下分割）'}
                 onClick={() => {
                   if (splitNote) {
                     prefs({ splitNoteId: '' })
@@ -956,19 +1040,13 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 <Columns2 />
               </button>
               <button
-                title="於獨立視窗開啟此筆記"
-                onClick={() => void home.openNoteWindow(n.id)}
-              >
-                <ExternalLink />
-              </button>
-              <button
                 className={n.fav ? 'gold' : ''}
                 title={n.fav ? '取消最愛' : '加入最愛'}
                 onClick={() => patch(n.id, { fav: !n.fav })}
               >
                 <Star />
               </button>
-              <button title="筆記資訊" onClick={() => show(panel === '資訊' ? '' : '資訊')}>
+              <button aria-pressed={panel === '資訊'} title="筆記資訊" onClick={() => show(panel === '資訊' ? '' : '資訊')}>
                 <PanelRight />
               </button>
               <button title="筆記選單" onClick={(e) => context(n.id, e.clientX, e.clientY)}>
@@ -977,38 +1055,6 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             </>
           )}
         </header>
-        {!standaloneNoteId && openTabs.length > 1 && (
-          <div className="tabsBar" role="tablist" aria-label="開啟的分頁">
-            {openTabs.map((tid) => {
-              const tabNote = get(tid)
-              if (!tabNote) return null
-              return (
-                <div
-                  key={tid}
-                  className={'tabChip' + (tid === n?.id ? ' active' : '')}
-                  role="tab"
-                  aria-selected={tid === n?.id}
-                >
-                  <button className="tabLabel" onClick={() => go(tid)}>
-                    {tabNote.pageMeta?.icon ? `${tabNote.pageMeta.icon} ` : ''}
-                    {label(tabNote, privacyMode)}
-                  </button>
-                  <button
-                    className="tabClose"
-                    title="關閉分頁"
-                    onClick={() => {
-                      const nextTabs = openTabs.filter((x) => x !== tid)
-                      const nextCurrent = tid === n?.id ? nextTabs.at(-1) || '' : p.current
-                      prefs({ openTabs: nextTabs, current: nextCurrent })
-                    }}
-                  >
-                    <X />
-                  </button>
-                </div>
-              )
-            })}
-          </div>
-        )}
         {(warning || status === '寫入失敗') && (
           <div className="alert">
             {status === '寫入失敗' ? (
@@ -1046,29 +1092,37 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 />
               )}
               <article className={n.pageMeta?.fullWidth ? 'fullWidth' : ''}>
-                {n.pageMeta?.icon && <div className="pageIcon">{n.pageMeta.icon}</div>}
-                {privacyMode && n.private ? (
-                  <div className="title maskedTitle">私密筆記（已遮蔽）</div>
-                ) : (
-                  <input
-                    aria-label="筆記標題"
-                    className="title"
-                    placeholder="未命名筆記"
-                    value={n.title}
-                    onChange={(e) => patch(n.id, { title: e.target.value })}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                        let first = document.querySelector<HTMLElement>('.rich')
-                        if (!first) {
-                          patch(n.id, { blocks: [block(), ...n.blocks] })
-                          requestAnimationFrame(() =>
-                            document.querySelector<HTMLElement>('.rich')?.focus(),
-                          )
-                        } else first.focus()
-                      }
-                    }}
-                  />
-                )}
+                <div className="titleRow">
+                  {n.pageMeta?.icon && !(privacyMode && n.private) && (
+                    <div className="pageIcon">{n.pageMeta.icon}</div>
+                  )}
+                  {privacyMode && n.private ? (
+                    <div className="title maskedTitle">私密筆記（已遮蔽）</div>
+                  ) : (
+                    <input
+                      aria-label="筆記標題"
+                      className="title"
+                      placeholder="未命名筆記"
+                      value={n.title}
+                      title={n.title}
+                      onBlur={(e) => {
+                        e.currentTarget.scrollLeft = 0
+                      }}
+                      onChange={(e) => patch(n.id, { title: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          const first = document.querySelector<HTMLElement>('main .rich')
+                          if (!first) {
+                            patch(n.id, { blocks: [block(), ...n.blocks] })
+                            requestAnimationFrame(() =>
+                              document.querySelector<HTMLElement>('main .rich')?.focus(),
+                            )
+                          } else first.focus()
+                        }
+                      }}
+                    />
+                  )}
+                </div>
                 <div className="meta">
                   {n.tags.map((t) => (
                     <button className="tag" key={t} onClick={() => show('#' + t)}>
@@ -1079,20 +1133,17 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                     <Tag />
                     {n.tags.length ? '編輯標籤' : '加入標籤'}
                   </button>
-                  <button
-                    className={showPageStyle ? 'active' : ''}
-                    onClick={() => setShowPageStyle((v) => !v)}
-                  >
+                  <button popoverTarget="pageStyle" className="styleTrigger">
                     <SlidersHorizontal />
                     頁面樣式
                   </button>
                 </div>
-                {showPageStyle && (
+                <div id="pageStyle" popover="auto">
                   <PageStyleControls
                     meta={n.pageMeta}
                     onChange={(nextMeta) => patch(n.id, { pageMeta: nextMeta })}
                   />
-                )}
+                </div>
                 {n.pageMeta?.showProperties && (
                   <PropertiesSection
                     note={n}
@@ -1150,8 +1201,10 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             {splitNote && (
               <section className="splitPane" aria-label="分割檢視視窗">
                 <div className="splitPaneHead">
+                  <label className="splitPicker">
+                    切換筆記 <ChevronDown />
                   <select
-                    aria-label="右側分割筆記"
+                    aria-label="選擇分割筆記"
                     value={splitNote.id}
                     onChange={(e) => prefs({ splitNoteId: e.target.value })}
                   >
@@ -1163,19 +1216,22 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                         </option>
                       ))}
                   </select>
+                  </label>
                   <button title="關閉分割視窗" onClick={() => prefs({ splitNoteId: '' })}>
                     <X />
                   </button>
                 </div>
-                <div className="splitPaneBody">
+                <div className={`splitPaneBody font-${splitNote.pageMeta?.font || p.fontFamily || 'sans'} size-${splitNote.pageMeta?.fontSize || p.fontSize || 'md'}`}>
                   <article>
-                    <input
+                    {privacyMode && splitNote.private ? (
+                      <div className="title maskedTitle">私密筆記（已遮蔽）</div>
+                    ) : <input
                       aria-label="分割筆記標題"
                       className="title"
                       placeholder="未命名筆記"
                       value={splitNote.title}
                       onChange={(e) => patch(splitNote.id, { title: e.target.value })}
-                    />
+                    />}
                     <Editor
                       key={'split-' + splitNote.id}
                       note={splitNote}
@@ -1215,8 +1271,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           {[
             ['建立者', n.createdBy || 'Peter'],
             ['修改者', n.updatedBy || 'Peter'],
-            ['建立', when(n.created)],
-            ['修改', when(n.updated)],
+            ['建立', shortTime(n.created)],
+            ['修改', shortTime(n.updated)],
             ['字數', n.blocks.reduce((s, b) => s + b.text.length, 0)],
             ['區塊', n.blocks.length],
             ['附件', n.blocks.filter((b) => b.asset).length],
@@ -1329,7 +1385,26 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         </div>
       )}
       {ctx && menu && (
-        <div className="float options" style={{ left: menu.x, top: menu.y }}>
+        <div className="float options noteMenu" style={{ left: menu.x, top: menu.y }}>
+          {ctx.parent && get(ctx.parent) && (
+            <button onClick={() => go(ctx.parent)}>
+              <Folder />
+              <span>前往 {label(get(ctx.parent)!, privacyMode)}</span>
+            </button>
+          )}
+          {!sidebar && (
+            <>
+              <button onClick={openTemplates}><LayoutTemplate />範本</button>
+              <button onClick={() => open('設定')}><Settings />設定</button>
+              <hr />
+            </>
+          )}
+          {!ctx.folder && (
+            <button onClick={() => { close(); void home.openNoteWindow(ctx.id) }}>
+              <ExternalLink />
+              在獨立視窗開啟
+            </button>
+          )}
           <button onClick={() => add(ctx.id)}>
             <FilePlus2 />
             {ctx.folder ? '新增筆記' : '新增子頁面'}
@@ -1354,6 +1429,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               複製筆記
             </button>
           )}
+          <hr />
           <button
             onClick={() => {
               patch(ctx.id, { pinned: !ctx.pinned })
@@ -1403,6 +1479,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               </button>
             </>
           )}
+          <hr />
           <button className="danger" onClick={() => remove(ctx)}>
             <Trash2 />
             移至垃圾桶
@@ -1425,6 +1502,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             </header>
             {dialog === '搜尋' && (
               <CompoundSearchBox
+                recent={p.recent}
                 items={items}
                 tags={tags}
                 privacyMode={privacyMode}
@@ -1441,6 +1519,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             )}
             {dialog === '快速記事' && (
               <QuickNotePane
+                privacyMode={privacyMode}
                 items={items}
                 onCommitted={(nextLib, newId) => {
                   replaceLibrary(nextLib)
@@ -1526,6 +1605,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                   </button>
                 </div>
 
+                <div className="settingsBody" key={settingsTab}>
                 {settingsTab === 'general' && (
                   <>
                     <h3>外觀</h3>
@@ -1579,7 +1659,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                         {Object.keys(colors).find(
                           (k) => colors[k as keyof typeof colors] === p.accent,
                         ) || '自訂'}
-                        　{p.accent.toUpperCase()}
+                         {' · '}{p.accent.toUpperCase()}
                       </span>
                       <button
                         onClick={() =>
@@ -1602,18 +1682,18 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                       </select>
                     </div>
                     <div className="setting">
-                      <span>工具列模式（預設浮動工具列）</span>
+                      <span>編輯工具列</span>
                       <label className="permCheck">
                         <input
                           type="checkbox"
                           checked={Boolean(p.fixedToolbar)}
                           onChange={(e) => prefs({ fixedToolbar: e.target.checked })}
                         />
-                        開啟固定工具列
+                        固定在頁面上方
                       </label>
                     </div>
                     <div className="setting">
-                      <span>指定首頁筆記</span>
+                      <span>啟動時開啟</span>
                       <select
                         aria-label="指定首頁筆記"
                         value={p.homeNoteId || ''}
@@ -1986,6 +2066,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                     </div>
                   </div>
                 )}
+                </div>
               </>
             )}
             {dialog === '移動' && target && (
@@ -2075,7 +2156,17 @@ home
   .load()
   .then((initial) => {
     if (windowMode === 'quick') {
-      root.render(<QuickNotePane items={initial.items} standalone />)
+      const { mode, accent, privacyMode } = initial.prefs
+      const dark =
+        mode === 'system' ? matchMedia('(prefers-color-scheme:dark)').matches : mode === 'dark'
+      root.render(
+        <div
+          className={dark ? 'app dark' : 'app'}
+          style={{ '--accent': accent, '--ink': themeColor(accent, dark) } as CSSProperties}
+        >
+          <QuickNotePane items={initial.items} privacyMode={privacyMode} standalone />
+        </div>,
+      )
       return
     }
     const startLib =

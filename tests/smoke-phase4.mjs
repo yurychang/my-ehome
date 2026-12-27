@@ -52,11 +52,27 @@ try {
   // 1. Source note with text & Page Personalization (icon, cover, toc)
   await w.locator('.title').fill('來源筆記')
   await w.locator('.rich').first().fill('初始來源內容')
+  const writingPositions = () => w.evaluate(() =>
+    ['main .title', 'main .rich'].map(selector => {
+      const { x, y } = document.querySelector(selector).getBoundingClientRect()
+      return [x, y]
+    }),
+  )
+  const originalPositions = await writingPositions()
   await w.locator('button', { hasText: '頁面樣式' }).click()
+  assert.deepEqual(await writingPositions(), originalPositions)
   await w.locator('.pageStyleBar button', { hasText: '加入圖示' }).click()
   await w.locator('.pageStyleBar button', { hasText: '加入封面' }).click()
   await w.waitForSelector('.pageCover')
   await w.waitForSelector('.pageIcon')
+  assert.deepEqual(await writingPositions(), originalPositions)
+  await w.locator('.coverChoice').nth(1).click()
+  assert.deepEqual(await writingPositions(), originalPositions)
+  await w.locator('.pageStyleBar button', { hasText: '移除封面' }).click()
+  assert.deepEqual(await writingPositions(), originalPositions)
+  await w.locator('.pageStyleBar button', { hasText: '加入封面' }).click()
+  await w.keyboard.press('Escape')
+  assert.deepEqual(await writingPositions(), originalPositions)
 
   // 2. Quick Note draft persistence test (A18): type -> temp close -> reopen -> still there -> Ctrl+Enter commit
   await w.locator('header button[title*="快速記事"]').click()
@@ -116,6 +132,18 @@ try {
   assert.ok((await w.locator('.results button').count()) >= 1)
   await clip('p4-search')
   await w.keyboard.press('Escape')
+
+  // 分頁和最近開啟都應保留新增前的筆記，並可用鍵盤切換。
+  await w.locator('.splitPaneHead button').click()
+  await w.keyboard.press('Control+n')
+  await w.locator('.title').fill('分頁測試')
+  await w.keyboard.press('Control+k')
+  await w.locator('#searchResults button').nth(1).waitFor()
+  await w.keyboard.press('ArrowDown')
+  await w.keyboard.press('Enter')
+  assert.equal(await w.locator('.title').inputValue(), '快速草稿筆記')
+  await w.locator('.tabChip.active .tabClose').click()
+  assert.equal(await w.locator('.title').inputValue(), '分頁測試')
 
   await shutdown()
   console.log('Phase 4 桌面 UI、快速記事草稿保留、頁面封面圖示、左右分割同步嵌入與獨立副本、複合搜尋驗證全部通過')
