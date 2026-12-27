@@ -1,3 +1,4 @@
+import { toast, Toaster } from './toast'
 import { createRoot } from 'react-dom/client'
 import { useState, useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
 import {
@@ -279,8 +280,8 @@ function WindowControls() {
 function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId?: string }) {
   const [lib, setLib] = useState(initial),
     latest = useRef(initial)
-  const [status, setStatus] = useState('已儲存'),
-    [warning, warn] = useState('')
+  const [status, setStatus] = useState('已儲存')
+  const warn = toast.error
   const [dialog, modal] = useState(''),
     [settingsTab, setSettingsTab] = useState<
       'general' | 'sync' | 'exchange' | 'agents' | 'audit' | 'service'
@@ -463,6 +464,17 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     if (kind === '重新命名') type(get(id)?.title || '')
   }
 
+  const lastNotification = useRef<string | undefined>(undefined)
+  function receiveNotifications(next: NotificationItem[]) {
+    const previous = lastNotification.current
+    const newest = next[0]
+    if (!standaloneNoteId && previous !== undefined && newest && !newest.read && newest.id !== previous) {
+      toast.info(newest.title)
+    }
+    lastNotification.current = newest?.id || ''
+    setNotifications(next)
+  }
+
   async function refreshAdminData() {
     try {
       const [ag, au, bt, nt, sv, ss, sc, cf, rp, ei, ssr, tpl] = await Promise.all([
@@ -482,7 +494,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       setAgents(ag)
       setAuditLogs(au)
       setBatches(bt)
-      setNotifications(nt)
+      receiveNotifications(nt)
       setServiceInfo(sv)
       setSyncStatus(ss)
       setSyncConfig(sc)
@@ -614,6 +626,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     commit({ items: all, prefs: { ...p, current: current?.id || '' } })
     show('')
     close()
+    toast.success(x.folder ? '資料夾已移至垃圾桶' : '筆記已移至垃圾桶')
   }
 
   function undoDelete(x: Entry) {
@@ -644,7 +657,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         await flush()
         home.close()
       } catch {
-        warn('尚有未儲存的變更，請重試後再關閉。')
+        // flush 失敗時保留視窗，由常駐通知提供重試。
       }
     })
     void refreshAdminData()
@@ -680,6 +693,9 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       if (!(e.target as Element).closest('.options')) menuSet(null)
     })
     // Lightweight poll for external JSON edits or background sync completions (never overwrites unsaved local drafts)
+    const notificationPoll = standaloneNoteId ? undefined : window.setInterval(() => {
+      void home.notificationsList().then(receiveNotifications).catch(() => {})
+    }, 5000)
     const syncPoll = window.setInterval(async () => {
       try {
         const st = await home.syncStatus()
@@ -700,6 +716,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       } catch {}
     }, 1200)
     return () => {
+      clearInterval(notificationPoll)
       clearInterval(syncPoll)
       document.removeEventListener('keydown', key)
     }
@@ -842,12 +859,10 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             overSet('')
           }}
         >
-          {kids.length || x.folder ? (
+          {!x.folder && kids.length > 0 && (
             <button aria-expanded={expanded} title={expanded ? '收合' : '展開'} onMouseDown={e => e.preventDefault()} onClick={() => toggle(x.id)}>
               {expanded ? <ChevronDown /> : <ChevronRight />}
             </button>
-          ) : (
-            <span className="spacer" />
           )}
           <button className="grow" aria-current={active} title={label(x, privacyMode)} aria-expanded={x.folder ? expanded : undefined}
             onClick={(e) => {
@@ -926,6 +941,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
 
   return (
     <div className={'app ' + (dark ? 'dark ' : '') + (privacyMode ? 'privacy-on' : '')} style={colorStyle}>
+      <Toaster retry={status === '寫入失敗' ? () => { void flush().catch(() => {}) } : undefined} />
       {sidebar && (
         <aside aria-label="工作區">
           <header className="brand">
@@ -1031,6 +1047,11 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 {folder && (
                   <button title="在此新增筆記" onClick={() => add(folder.id)}>
                     <Plus />
+                  </button>
+                )}
+                {folder && (
+                  <button title="資料夾選單" onClick={e => context(folder.id, e.clientX, e.clientY)}>
+                    <Ellipsis />
                   </button>
                 )}
               </header>
@@ -1312,30 +1333,6 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           )}
           <WindowControls />
         </header>
-        {(warning || status === '寫入失敗') && (
-          <div className="alert">
-            {status === '寫入失敗' ? (
-              <>
-                寫入失敗，草稿仍在視窗中。
-                <button
-                  onClick={() => {
-                    warn('')
-                    flush().catch(() => {})
-                  }}
-                >
-                  重試儲存
-                </button>
-              </>
-            ) : (
-              <>
-                {warning}
-                <button onClick={() => warn('')}>
-                  <X />
-                </button>
-              </>
-            )}
-          </div>
-        )}
         {n ? (
           <div className={splitNote ? 'splitWorkspace' : 'singleWorkspace'}>
             <main
@@ -1626,13 +1623,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       )}
       {ctx && menu && !menu.create && (
         <div className="float options noteMenu" style={{ left: menu.x, top: menu.y }}>
-          {ctx.folder && <button onClick={() => { close(); showList(ctx.id) }}><List />摘要列表</button>}
-          {ctx.parent && get(ctx.parent) && (
-            <button onClick={() => go(ctx.parent)}>
-              <Folder />
-              <span>前往 {label(get(ctx.parent)!, privacyMode)}</span>
-            </button>
-          )}
+          {ctx.folder && panel !== ctx.id && <button onClick={() => { close(); showList(ctx.id) }}><List />摘要列表</button>}
           {!sidebar && (
             <>
               <button onClick={() => openTemplates()}><LayoutTemplate />範本</button>
@@ -2411,6 +2402,7 @@ home
           style={{ '--accent': accent, '--ink': themeColor(accent, dark) } as CSSProperties}
         >
           <WindowControls />
+          <Toaster />
           <QuickNotePane items={initial.items} privacyMode={privacyMode} standalone />
         </div>,
       )

@@ -18,6 +18,7 @@ const launch = async () => {
     timeout: 18000,
   })
   w = await app.firstWindow({ timeout: 12000 })
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false))
   w.setDefaultTimeout(6000)
   w.on('pageerror', (e) => console.error(e.message))
   await w.waitForSelector('.title')
@@ -66,7 +67,7 @@ try {
   await clip('p3-sync-preview')
 
   await w.locator('.tokenBox button', { hasText: '以 ID 合併（預設）' }).click()
-  await w.waitForSelector('.infoBox')
+  await w.locator('.toast.success', { hasText: '已連接並完成首次同步' }).waitFor()
   assert.equal(existsSync(join(syncDir, 'sync-manifest.json')), true, '同步資料夾應產生 sync-manifest.json')
   await clip('p3-sync-connected')
 
@@ -78,10 +79,21 @@ try {
   // Switch to Settings -> 匯入匯出 tab -> test Rebuild Index
   await action('設定')
   await w.locator('.tabs button', { hasText: '匯入匯出' }).click()
-  await w.locator('.adminPane button', { hasText: '重建索引' }).click()
-  await w.waitForSelector('.infoBox')
-  assert.ok((await w.locator('.infoBox').innerText()).includes('已重建 SQLite'))
+  const rebuild = w.locator('.adminPane button', { hasText: '重建索引' })
+  await rebuild.scrollIntoViewIfNeeded()
+  const before = await rebuild.boundingBox()
+  await rebuild.click()
+  const notice = w.locator('.toast.success', { hasText: '已重建 SQLite' })
+  await notice.waitFor()
+  assert.deepEqual(await rebuild.boundingBox(), before)
+  await notice.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)).then(() => {}))
+  const box = await notice.boundingBox()
+  const viewport = await w.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+  assert.ok(Math.abs(viewport.width - box.x - box.width - 16) < 1)
+  assert.ok(Math.abs(viewport.height - box.y - box.height - 16) < 1)
   await clip('p3-exchange')
+  await notice.locator('button').click()
+  await notice.waitFor({ state: 'hidden' })
   await w.keyboard.press('Escape')
 
   // External JSON modification test while desktop window is running!

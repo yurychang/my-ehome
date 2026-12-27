@@ -1,3 +1,4 @@
+import { toast } from './toast'
 import { useState, useEffect } from 'react'
 import {
   RefreshCw,
@@ -5,7 +6,6 @@ import {
   Play,
   FolderOpen,
   AlertTriangle,
-  Check,
   RotateCcw,
   Download,
   Upload,
@@ -91,7 +91,6 @@ export function SyncTab({
 
   const [preview, setPreview] = useState<SyncPreview | null>(null)
   const [working, setWorking] = useState(false)
-  const [infoMsg, setInfoMsg] = useState('')
 
   useEffect(() => {
     if (!config) return
@@ -146,7 +145,6 @@ export function SyncTab({
 
   async function handlePreview() {
     setWorking(true)
-    setInfoMsg('')
     try {
       const p = await home.syncPreview(buildConfig())
       setPreview(p)
@@ -163,12 +161,11 @@ export function SyncTab({
       return
     }
     setWorking(true)
-    setInfoMsg('')
     try {
       const res = await home.syncConnect(buildConfig(), mode)
       onLibraryChange(res.library)
       setPreview(null)
-      setInfoMsg(
+      toast.success(
         res.recoveryPointId
           ? `已完成單向覆蓋同步（復原點: ${res.recoveryPointId}）`
           : '已連接並完成首次同步',
@@ -200,11 +197,10 @@ export function SyncTab({
             disabled={working || status.paused}
             onClick={async () => {
               setWorking(true)
-              setInfoMsg('')
               try {
                 const res = await home.syncRun()
                 onLibraryChange(res.library)
-                setInfoMsg('已完成同步')
+                toast.success('已完成同步')
                 await onRefresh()
               } catch (e) {
                 onWarn(e instanceof Error ? e.message : '同步失敗')
@@ -253,7 +249,7 @@ export function SyncTab({
             onClick={async () => {
               await home.syncDisconnect()
               setPreview(null)
-              setInfoMsg('已關閉同步（本機資料保留不變）')
+              toast.success('已關閉同步（本機資料保留不變）')
               await onRefresh()
             }}
           >
@@ -273,12 +269,6 @@ export function SyncTab({
         </div>
       )}
 
-      {infoMsg && (
-        <div className="infoBox">
-          <Check />
-          <span>{infoMsg}</span>
-        </div>
-      )}
 
       <h3>
         <Cloud />
@@ -581,7 +571,7 @@ export function SyncTab({
                     try {
                       const res = await home.syncRestoreRecoveryPoint(rp.id)
                       onLibraryChange(res.library)
-                      setInfoMsg(`已從復原點 ${rp.id} 還原`)
+                      toast.success(`已從復原點 ${rp.id} 還原`)
                       await onRefresh()
                     } catch (e) {
                       onWarn(e instanceof Error ? e.message : '復原失敗')
@@ -613,7 +603,6 @@ export function ExchangeTab({
 }) {
   const home = window.home
   const [busy, setBusy] = useState(false)
-  const [msg, setMsg] = useState('')
   const [importDraft, setImportDraft] = useState<{
     filePath: string
     format: ExportFormat
@@ -623,11 +612,10 @@ export function ExchangeTab({
 
   async function doExport(format: ExportFormat) {
     setBusy(true)
-    setMsg('')
     try {
       const res = await home.exportFile(format)
       if (!res.canceled && res.filePath) {
-        setMsg(`已匯出 ${format.toUpperCase()} 至 ${res.filePath}`)
+        toast.success(`已匯出 ${format.toUpperCase()} 至 ${res.filePath}`)
       }
     } catch (e) {
       onWarn(e instanceof Error ? e.message : '匯出失敗')
@@ -638,7 +626,6 @@ export function ExchangeTab({
 
   async function pickImport() {
     setBusy(true)
-    setMsg('')
     try {
       const res = await home.importPickAndPreview()
       if (!res.canceled && res.filePath && res.format && res.preview) {
@@ -654,7 +641,6 @@ export function ExchangeTab({
   async function executeImport() {
     if (!importDraft) return
     setBusy(true)
-    setMsg('')
     try {
       const { result, library } = await home.importExecute(
         importDraft.filePath,
@@ -663,7 +649,7 @@ export function ExchangeTab({
       )
       onLibraryChange(library)
       setImportDraft(null)
-      setMsg(
+      toast.success(
         `匯入完成: 新增 ${result.importedNotes} 篇筆記、${result.importedFolders} 個資料夾、${result.importedAssets} 個附件` +
           (result.overwritten ? `、覆蓋 ${result.overwritten} 筆` : '') +
           (result.skipped ? `、略過 ${result.skipped} 筆` : ''),
@@ -678,12 +664,6 @@ export function ExchangeTab({
 
   return (
     <div className="adminPane">
-      {msg && (
-        <div className="infoBox">
-          <Check />
-          <span>{msg}</span>
-        </div>
-      )}
 
       <h3>
         <Download />
@@ -772,7 +752,7 @@ export function ExchangeTab({
             setBusy(true)
             try {
               const res = await home.rebuildIndex()
-              setMsg(`已重建 SQLite 搜尋索引，共索引 ${res.indexedNotes} 篇筆記。`)
+              toast.success(`已重建 SQLite 搜尋索引，共索引 ${res.indexedNotes} 篇筆記。`)
             } catch (e) {
               onWarn(e instanceof Error ? e.message : '重建索引失敗')
             } finally {

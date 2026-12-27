@@ -245,7 +245,16 @@ footer,
   border-radius: 3px;
   padding: 1px;
 }
-.sec > button[aria-expanded]:hover svg {
+.templateNav, nav .sec {
+  border-radius: 6px;
+}
+.templateNav:hover, nav .sec:hover {
+  background: var(--hover);
+}
+.templateNav > .wide:hover {
+  background: transparent;
+}
+.templateNav > button:last-child:hover, nav .sec > button:not([aria-expanded]):hover {
   background: var(--hover);
 }
 .sec > button[aria-expanded]:focus-visible svg {
@@ -295,8 +304,8 @@ footer,
   padding: 3px 2px;
   gap: 8px;
 }
-.node .spacer {
-  width: 19px;
+.node .grow:first-child {
+  padding-left: 23px;
 }
 .node .more {
   opacity: 0;
@@ -862,14 +871,52 @@ input[type='color'] {
 .empty {
   margin: auto;
 }
-.alert {
-  padding: 8px;
-  background: var(--wash);
-  color: var(--danger);
-  text-align: center;
+.toaster {
+  position: fixed;
+  z-index: 20;
+  right: 16px;
+  bottom: 16px;
+  display: grid;
+  gap: 8px;
+  width: min(350px, 100vw - 32px);
+  pointer-events: none;
 }
-.alert button {
-  font-weight: 600;
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 14px;
+  background: var(--paper);
+  color: var(--txt);
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px var(--shade);
+  font-size: 13px;
+}
+.toast > svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--ink);
+}
+.toast.error > svg { color: var(--danger); }
+.toast > span {
+  overflow-wrap: anywhere;
+  max-height: 14vh;
+  overflow: auto;
+  user-select: text;
+}
+.toast button {
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .toast { animation: toastIn 150ms ease-out; }
+}
+@keyframes toastIn {
+  from { opacity: 0; transform: translateY(6px); }
 }
 @media (max-width: 1030px) {
   .info {
@@ -1188,22 +1235,6 @@ mark[data-private] {
 .warnBox strong {
   display: block;
   margin-bottom: 2px;
-}
-.infoBox {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  padding: 8px 11px;
-  border-radius: 8px;
-  background: var(--wash);
-  border: 1px solid var(--ink);
-  font-size: 12.5px;
-}
-.infoBox svg {
-  width: 15px;
-  height: 15px;
-  color: var(--ink);
-  flex: none;
 }
 .conflictCard {
   display: flex;

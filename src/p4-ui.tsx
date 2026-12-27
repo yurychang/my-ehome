@@ -1,3 +1,4 @@
+import { toast } from './toast'
 import { Editor } from './editor'
 import { useLayoutEffect, useState, useEffect, useRef } from 'react'
 import {
@@ -59,7 +60,6 @@ export function QuickNotePane({
   const [tagInput, setTagInput] = useState('')
   const [loaded, setLoaded] = useState(false)
   const [recording, setRecording] = useState(false)
-  const [statusMsg, setStatusMsg] = useState('')
   const recRef = useRef<MediaRecorder | null>(null)
   const chunksRef = useRef<Blob[]>([])
   const filePicker = useRef<HTMLInputElement>(null)
@@ -73,7 +73,7 @@ export function QuickNotePane({
         if (unsaved.current) await home.quickDraftSave(unsaved.current)
         home.close()
       } catch {
-        setStatusMsg('草稿儲存失敗，請重試後再關閉。')
+        toast.error('草稿儲存失敗，請重試後再關閉。')
       }
     })
   }, [standalone])
@@ -93,7 +93,6 @@ export function QuickNotePane({
   }, [])
 
   const updateDraft = (patch: Partial<QuickNoteDraft>) => {
-    setStatusMsg('')
     setDraft((prev) => {
       const next = { ...prev, ...patch, updatedAt: Date.now() }
       unsaved.current = next
@@ -101,7 +100,7 @@ export function QuickNotePane({
       saveTimer.current = window.setTimeout(() => {
         void home.quickDraftSave(next).then(() => {
           if (unsaved.current === next) unsaved.current = null
-        }).catch(() => setStatusMsg('草稿儲存失敗'))
+        }).catch(() => toast.error('草稿儲存失敗'))
       }, 150)
       return next
     })
@@ -161,13 +160,13 @@ export function QuickNotePane({
       rec.start()
       setRecording(true)
     } catch {
-      setStatusMsg('無法存取麥克風')
+      toast.error('無法存取麥克風')
     }
   }
 
   const commit = async () => {
     if (!draft.text.trim() && !draft.assets.length) {
-      setStatusMsg('請先輸入文字或附加檔案')
+      toast.error('請先輸入文字或附加檔案')
       return
     }
     clearTimeout(saveTimer.current)
@@ -179,7 +178,7 @@ export function QuickNotePane({
       if (standalone) window.close()
       else onClose?.()
     } catch (e) {
-      setStatusMsg(e instanceof Error ? e.message : '儲存失敗，草稿已保留')
+      toast.error(e instanceof Error ? e.message : '儲存失敗，草稿已保留')
       await flushDraftNow(draft)
     }
   }
@@ -354,7 +353,6 @@ export function QuickNotePane({
         </div>
       )}
 
-      {statusMsg && <small className="dangerText">{statusMsg}</small>}
 
       <div className="syncToolbar" style={{ justifyContent: 'space-between' }}>
         <button
@@ -364,7 +362,6 @@ export function QuickNotePane({
             await home.quickDraftClear()
             unsaved.current = null
             setDraft(EMPTY_DRAFT)
-            setStatusMsg('')
           }}
         >
           清空草稿
@@ -725,7 +722,6 @@ export function TemplatesDialog({
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [pending, setPending] = useState(0)
-  const [error, setError] = useState('')
   const blocked = saving || pending > 0
   useLayoutEffect(() => {
     guard.current = () => !blocked && (!dirty || window.confirm('捨棄未儲存的範本變更？'))
@@ -737,22 +733,19 @@ export function TemplatesDialog({
   function edit(next: TemplateDraft | null) {
     setDraft(next)
     setDirty(false)
-    setError('')
   }
   function changeDraft(patch: Partial<TemplateDraft>) {
     setDraft((prev) => prev && { ...prev, ...patch })
     setDirty(true)
-    setError('')
   }
   async function run(action: () => Promise<void>) {
     if (blocked) return
     setSaving(true)
-    setError('')
     try {
       await flush()
       await action()
     } catch (e) {
-      setError(e instanceof Error ? e.message : '操作失敗，請再試一次。')
+      toast.error(e instanceof Error ? e.message : '操作失敗，請再試一次。')
     } finally {
       setSaving(false)
     }
@@ -799,11 +792,6 @@ export function TemplatesDialog({
             {saving ? '儲存中' : '儲存範本'}
           </button>
         </div>
-        {error && (
-          <div className="dangerText" role="alert">
-            {error}
-          </div>
-        )}
         <div className="templateBody" inert={saving}>
           <input
             autoFocus
@@ -837,7 +825,7 @@ export function TemplatesDialog({
             busy={(job) => {
               setPending((n) => n + 1)
               void job
-                .catch(() => setError('無法處理附件，請再試一次。'))
+                .catch(() => toast.error('無法處理附件，請再試一次。'))
                 .finally(() => setPending((n) => n - 1))
             }}
           />
@@ -858,11 +846,6 @@ export function TemplatesDialog({
           </button>
         )}
       </div>
-      {error && (
-        <div className="dangerText" role="alert">
-          {error}
-        </div>
-      )}
       {!templates.length && <p className="muted">尚未建立範本</p>}
       {templates.map((t) => (
         <div className="templateRow" key={t.id}>
