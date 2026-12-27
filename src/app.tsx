@@ -31,6 +31,19 @@ import {
   ArchiveRestore,
   Palette,
   NotebookPen,
+  Eye,
+  EyeOff,
+  Lock,
+  Unlock,
+  Shield,
+  ShieldOff,
+  Archive,
+  Bell,
+  Bot,
+  History,
+  Server,
+  KeyRound,
+  Ban,
 } from 'lucide-react'
 import {
   defaults,
@@ -43,17 +56,26 @@ import {
   trash,
   restore,
   canMove,
-  searchable,
+  displayBlockText,
+  type AgentPermissions,
+  type AgentSummary,
+  type AuditEntry,
+  type BatchRecord,
   type Entry,
   type Prefs,
   type Library,
   type Hit,
+  type NotificationItem,
+  type RevisionRecord,
+  type RoleTemplate,
+  type ServiceInfo,
 } from './model'
 import { Editor } from './editor'
 import './app.css'
 
 const home = window.home,
   root = createRoot(document.getElementById('root')!)
+
 const colors = {
   陶土: '#bc5834',
   琥珀: '#b8751c',
@@ -62,26 +84,37 @@ const colors = {
   森林: '#347663',
   靛藍: '#5355b2',
 }
+
+const roleLabels: Record<RoleTemplate, string> = {
+  reader: '閱讀者',
+  recorder: '記錄者',
+  editor: '編輯者',
+  admin: '管理者',
+}
+
 const when = (t: number) =>
   new Date(t).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' })
+
 function themeColor(hex: string, dark: boolean) {
   let rgb = hex.match(/[0-9a-f]{2}/gi)!.map((v) => parseInt(v, 16))
   function luminance() {
     const [r, g, b] = rgb
       .map((v) => v / 255)
       .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
-    return r * 0.2126 + g * 0.7152 + b * 0.0722
+    return r * 0.2126 + g * 0.7152 + b * 0.722
   }
   while (dark ? luminance() < 0.42 : luminance() > 0.12)
     rgb = rgb.map((c) => (dark ? c + (255 - c) * 0.08 : c * 0.92))
   return 'rgb(' + rgb.map(Math.round).join(',') + ')'
 }
+
 function App({ initial }: { initial: Library }) {
   const [lib, setLib] = useState(initial),
     latest = useRef(initial)
   const [status, setStatus] = useState('已儲存'),
     [warning, warn] = useState('')
   const [dialog, modal] = useState(''),
+    [settingsTab, setSettingsTab] = useState<'general' | 'agents' | 'audit' | 'service'>('general'),
     [panel, show] = useState(''),
     [sidebar, side] = useState(true)
   const [query, querySet] = useState(''),
@@ -91,21 +124,43 @@ function App({ initial }: { initial: Library }) {
   const [subject, subjectSet] = useState(''),
     [over, overSet] = useState('')
   const [systemDark, setSystemDark] = useState(matchMedia('(prefers-color-scheme:dark)').matches)
+
+  // Phase 2 state
+  const [revisions, setRevisions] = useState<RevisionRecord[]>([])
+  const [agents, setAgents] = useState<AgentSummary[]>([])
+  const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([])
+  const [batches, setBatches] = useState<BatchRecord[]>([])
+  const [notifications, setNotifications] = useState<NotificationItem[]>([])
+  const [serviceInfo, setServiceInfo] = useState<ServiceInfo | null>(null)
+  const [issuedToken, setIssuedToken] = useState<{ name: string; token: string } | null>(null)
+  const [agentName, setAgentName] = useState('')
+  const [agentRole, setAgentRole] = useState<RoleTemplate>('editor')
+  const [agentFolder, setAgentFolder] = useState('')
+  const [agentExtra, setAgentExtra] = useState<Partial<AgentPermissions>>({})
+
   const drag = useRef(''),
     timer = useRef(0),
     writing = useRef<Promise<void> | null>(null),
     saved = useRef(initial),
     jobs = useRef(new Set<Promise<void>>())
+
   const { prefs: p, items } = lib,
+    privacyMode = Boolean(p.privacyMode),
     live = items.filter((x) => !x.deletedAt),
+    activeLive = live.filter((x) => !x.archived),
+    archivedItems = live.filter((x) => x.archived),
     dead = items.filter((x) => x.deletedAt)
+
   const get = (id: string) => live.find((n) => n.id === id)
   const n = get(p.current),
     target = get(subject),
     ctx = get(menu?.id || '')
   const dark = p.mode === 'system' ? systemDark : p.mode === 'dark'
   const tags = [...new Set(live.flatMap((x) => x.tags))].sort()
-  const children = (id: string) => sorted(live.filter((x) => x.parent === id))
+  const children = (id: string) => sorted(activeLive.filter((x) => x.parent === id))
+  const unreadCount = notifications.filter((x) => !x.read).length
+  const pendingBatches = batches.filter((b) => b.status === 'pending_approval')
+
   const path = (x: Entry) => {
     let a = [x]
     let parent = get(x.parent)
@@ -115,21 +170,26 @@ function App({ initial }: { initial: Library }) {
     }
     return a
   }
+
   const folder = get(panel)
   const listing =
     panel === '最近開啟'
       ? p.recent.map(get).filter((x): x is Entry => !!x)
-      : panel === '垃圾桶'
-        ? dead
-        : panel.startsWith('#')
-          ? live.filter((x) => x.tags.includes(panel.slice(1)))
-          : children(folder?.id || '')
+      : panel === '封存'
+        ? archivedItems
+        : panel === '垃圾桶'
+          ? dead
+          : panel.startsWith('#')
+            ? live.filter((x) => x.tags.includes(panel.slice(1)))
+            : children(folder?.id || '')
+
   function busy(promise: Promise<void>) {
     jobs.current.add(promise)
     promise
       .catch(() => warn('無法處理檔案，請確認檔案權限與可用空間。'))
       .finally(() => jobs.current.delete(promise))
   }
+
   async function flush() {
     clearTimeout(timer.current)
     if (writing.current) return writing.current
@@ -153,6 +213,7 @@ function App({ initial }: { initial: Library }) {
       writing.current = null
     }
   }
+
   function commit(next: Library) {
     latest.current = next
     setLib(next)
@@ -160,26 +221,70 @@ function App({ initial }: { initial: Library }) {
     clearTimeout(timer.current)
     timer.current = window.setTimeout(() => flush().catch(() => {}), 280)
   }
-  function prefs(patch: Partial<Prefs>) {
-    const l = latest.current
-    commit({ ...l, prefs: { ...l.prefs, ...patch } })
+
+  function replaceLibrary(next: Library) {
+    latest.current = next
+    saved.current = next
+    setLib(next)
+    setStatus('已儲存')
   }
+
+  function prefs(patchData: Partial<Prefs>) {
+    const l = latest.current
+    commit({ ...l, prefs: { ...l.prefs, ...patchData } })
+  }
+
   function patch(id: string, data: Partial<Entry>) {
     const l = latest.current
     commit({ ...l, items: change(l.items, id, data) })
   }
+
   function close() {
     modal('')
     menuSet(null)
     type('')
+    setIssuedToken(null)
   }
+
   function open(kind: string, id = n?.id || '') {
     close()
     subjectSet(id)
     modal(kind)
+    if (kind === '設定') {
+      setSettingsTab('general')
+      void refreshAdminData()
+    }
     if (kind === '搜尋') querySet('')
     if (kind === '重新命名') type(get(id)?.title || '')
   }
+
+  async function refreshAdminData() {
+    try {
+      const [ag, au, bt, nt, sv] = await Promise.all([
+        home.agentsList(),
+        home.auditList(100),
+        home.batchesList(),
+        home.notificationsList(),
+        home.serviceInfo(),
+      ])
+      setAgents(ag)
+      setAuditLogs(au)
+      setBatches(bt)
+      setNotifications(nt)
+      setServiceInfo(sv)
+    } catch {
+      // ignore when core is stopped
+    }
+  }
+
+  function togglePrivacyMode() {
+    const nextMode = !privacyMode
+    if (nextMode) {
+      menuSet(null)
+    }
+    prefs({ privacyMode: nextMode })
+  }
+
   function go(id: string, bid = '', all = latest.current.items) {
     close()
     const a = all.find((x) => x.id === id && !x.deletedAt)
@@ -202,8 +307,8 @@ function App({ initial }: { initial: Library }) {
     if (panel === '垃圾桶' || (panel && panel !== '資訊' && !listing.some((x) => x.id === id)))
       show('')
     requestAnimationFrame(() => {
-      const scroll = document.querySelector('main')!
-      scroll.scrollTop = 0
+      const scroll = document.querySelector('main')
+      if (scroll) scroll.scrollTop = 0
       const row = document.getElementById('b' + bid)
       if (row) {
         row.scrollIntoView({ block: 'center' })
@@ -213,24 +318,26 @@ function App({ initial }: { initial: Library }) {
       }
     })
   }
+
   function add(parent = '', isFolder = false) {
     const x = entry(parent, isFolder, isFolder ? input.trim() : '')
     if (isFolder && !x.title) return
     const l = latest.current,
-      items = [...l.items, x]
+      nextItems = [...l.items, x]
     if (isFolder) {
       commit({
-        items,
+        items: nextItems,
         prefs: { ...l.prefs, collapsed: l.prefs.collapsed.filter((k) => k !== parent) },
       })
       show(x.id)
       close()
     } else {
-      go(x.id, '', items)
+      go(x.id, '', nextItems)
       show('')
       requestAnimationFrame(() => document.querySelector<HTMLElement>('.rich')?.focus())
     }
   }
+
   function move(x: Entry, parent: string, before?: Entry) {
     if (!canMove(items, x, parent)) return
     let next = change(items, x.id, { parent, pinned: before?.pinned ?? x.pinned })
@@ -249,6 +356,7 @@ function App({ initial }: { initial: Library }) {
     show('')
     close()
   }
+
   function duplicate(x: Entry) {
     const copy = {
       ...entry(x.parent),
@@ -258,6 +366,7 @@ function App({ initial }: { initial: Library }) {
     }
     go(copy.id, '', [...items, copy])
   }
+
   function remove(x: Entry) {
     const all = trash(items, x.id),
       current =
@@ -267,6 +376,7 @@ function App({ initial }: { initial: Library }) {
     show('')
     close()
   }
+
   function undoDelete(x: Entry) {
     const all = restore(items, x.id)
     if (x.folder) {
@@ -274,14 +384,17 @@ function App({ initial }: { initial: Library }) {
       show(x.id)
     } else go(x.id, '', all)
   }
+
   function toggle(k: string) {
     prefs({
       collapsed: p.collapsed.includes(k) ? p.collapsed.filter((v) => v !== k) : [...p.collapsed, k],
     })
   }
+
   function context(id: string, x: number, y: number) {
-    menuSet({ id, x: Math.min(innerWidth - 216, x), y: Math.min(innerHeight - 318, y) })
+    menuSet({ id, x: Math.min(innerWidth - 216, x), y: Math.min(innerHeight - 360, y) })
   }
+
   useEffect(() => {
     const scheme = matchMedia('(prefers-color-scheme:dark)')
     scheme.onchange = () => setSystemDark(scheme.matches)
@@ -294,6 +407,7 @@ function App({ initial }: { initial: Library }) {
         warn('尚有未儲存的變更，請重試後再關閉。')
       }
     })
+    void refreshAdminData()
     const key = (e: KeyboardEvent) => {
       if (e.isComposing) return
       if (e.key === 'Escape') {
@@ -318,6 +432,7 @@ function App({ initial }: { initial: Library }) {
       if (!(e.target as Element).closest('.options')) menuSet(null)
     })
   }, [])
+
   useEffect(() => {
     if (dialog !== '搜尋') return
     let cancel = false
@@ -334,6 +449,23 @@ function App({ initial }: { initial: Library }) {
       cancel = true
     }
   }, [query, dialog])
+
+  useEffect(() => {
+    if (panel !== '資訊' || !n) return
+    let cancel = false
+    flush()
+      .then(() => home.revisions(n.id))
+      .then((r) => {
+        if (!cancel) setRevisions(r)
+      })
+      .catch(() => {
+        if (!cancel) setRevisions([])
+      })
+    return () => {
+      cancel = true
+    }
+  }, [panel, n?.id, n?.revision])
+
   function tree(x: Entry, depth = 0): ReactNode {
     const kids = children(x.id),
       expanded = !p.collapsed.includes(x.id),
@@ -379,14 +511,16 @@ function App({ initial }: { initial: Library }) {
           ) : (
             <span className="spacer" />
           )}
-          <button className="grow" title={label(x)} onClick={() => go(x.id)}>
+          <button className="grow" title={label(x, privacyMode)} onClick={() => go(x.id)}>
             {x.folder ? <Folder className="folderIcon" /> : <FileText />}
-            <span>{label(x)}</span>
+            <span>{label(x, privacyMode)}</span>
+            {x.private && <Shield className="tinyIcon" />}
+            {x.locked && <Lock className="tinyIcon" />}
             {x.pinned && <Pin />}
           </button>
           <button
             className="more"
-            aria-label={label(x) + ' 的選單'}
+            aria-label={label(x, privacyMode) + ' 的選單'}
             onClick={(e) => context(x.id, e.clientX, e.clientY)}
           >
             <Ellipsis />
@@ -400,6 +534,7 @@ function App({ initial }: { initial: Library }) {
       </div>
     )
   }
+
   function section(key: string, icon: ReactNode, body: ReactNode, action?: ReactNode) {
     const closed = p.collapsed.includes(key)
     return (
@@ -416,23 +551,27 @@ function App({ initial }: { initial: Library }) {
       </section>
     )
   }
+
   const tagAdd = (s: string) => {
     if (n && s.trim()) {
       patch(n.id, { tags: [...new Set([...n.tags, s.trim()])] })
       type('')
     }
   }
+
   const hit = (h: Hit) => {
     go(h.id, h.block)
     show('')
   }
+
   const colorStyle = {
     '--accent': p.accent,
     '--ink': themeColor(p.accent, dark),
     '--width': p.width + 'px',
   } as CSSProperties
+
   return (
-    <div className={'app ' + (dark ? 'dark' : '')} style={colorStyle}>
+    <div className={'app ' + (dark ? 'dark ' : '') + (privacyMode ? 'privacy-on' : '')} style={colorStyle}>
       {sidebar && (
         <aside>
           <header className="brand">
@@ -460,15 +599,25 @@ function App({ initial }: { initial: Library }) {
               <Clock3 />
               最近開啟
             </button>
+            {archivedItems.length > 0 && (
+              <button
+                className={'wide' + (panel === '封存' ? ' active' : '')}
+                onClick={() => show(panel === '封存' ? '' : '封存')}
+              >
+                <Archive />
+                封存
+                <small>{archivedItems.length}</small>
+              </button>
+            )}
             {section(
               '我的最愛',
               <Star />,
-              live
+              activeLive
                 .filter((x) => x.fav)
                 .map((x) => (
                   <button className="wide favorite" key={x.id} onClick={() => go(x.id)}>
                     <FileText />
-                    <span>{label(x)}</span>
+                    <span>{label(x, privacyMode)}</span>
                   </button>
                 )),
             )}
@@ -513,6 +662,9 @@ function App({ initial }: { initial: Library }) {
             <button className="wide" onClick={() => open('設定')}>
               <Settings />
               設定
+              {(unreadCount > 0 || pendingBatches.length > 0) && (
+                <span className="badge">{unreadCount || pendingBatches.length}</span>
+              )}
               <span className="sample" />
             </button>
           </footer>
@@ -530,7 +682,7 @@ function App({ initial }: { initial: Library }) {
       {panel && panel !== '資訊' && (
         <div className="listing">
           <header>
-            <strong>{folder ? label(folder) : panel === 'all' ? '所有筆記' : panel}</strong>
+            <strong>{folder ? label(folder, privacyMode) : panel === 'all' ? '所有筆記' : panel}</strong>
             {folder && (
               <button title="在此新增筆記" onClick={() => add(folder.id)}>
                 <Plus />
@@ -546,7 +698,7 @@ function App({ initial }: { initial: Library }) {
             x.deletedAt ? (
               <div className="deleted" key={x.id}>
                 <span>
-                  {label(x)}
+                  {label(x, privacyMode)}
                   <small>{when(x.deletedAt)}</small>
                 </span>
                 <button title="還原" onClick={() => undoDelete(x)}>
@@ -557,16 +709,17 @@ function App({ initial }: { initial: Library }) {
               <button key={x.id} className={n === x ? 'active' : ''} onClick={() => go(x.id)}>
                 <strong>
                   {x.pinned && <Pin />}
-                  {label(x)}
+                  {label(x, privacyMode)}
                 </strong>
                 <small>
                   {x.folder
                     ? '資料夾'
-                    : searchable(x)
-                        .slice(1)
-                        .map((l) => l.text)
-                        .join(' ')
-                        .trim() || '空白筆記'}
+                    : privacyMode && x.private
+                      ? '私密內容已遮蔽'
+                      : x.blocks
+                          .map((b) => displayBlockText(b, privacyMode))
+                          .join(' ')
+                          .trim() || '空白筆記'}
                 </small>
               </button>
             ),
@@ -601,14 +754,53 @@ function App({ initial }: { initial: Library }) {
                 .map((x) => (
                   <button key={x.id} onClick={() => go(x.id)}>
                     {x !== n && <ChevronRight />}
-                    <span>{label(x)}</span>
+                    <span>{label(x, privacyMode)}</span>
                   </button>
                 ))}
           </div>
+          {n?.locked && (
+            <span className="pill" title="已鎖定，Agent 無法修改或刪除">
+              <Lock />
+              已鎖定
+            </span>
+          )}
+          {n?.private && (
+            <span className="pill" title="私密筆記">
+              <Shield />
+              私密
+            </span>
+          )}
+          {n?.archived && (
+            <span className="pill">
+              <Archive />
+              封存
+            </span>
+          )}
           <small className="status">
             {status === '已儲存' && <Check />}
             {status}
           </small>
+          <button
+            className={privacyMode ? 'active' : ''}
+            aria-label="隱私模式"
+            title={privacyMode ? '關閉隱私模式（顯示原文）' : '開啟隱私模式（遮蔽私密內容）'}
+            onClick={togglePrivacyMode}
+          >
+            {privacyMode ? <EyeOff /> : <Eye />}
+          </button>
+          {(unreadCount > 0 || pendingBatches.length > 0) && (
+            <button
+              className="active"
+              title="查看重要通知與待確認批次"
+              onClick={() => {
+                open('設定')
+                setSettingsTab('audit')
+                void home.notificationsReadAll().then(() => refreshAdminData())
+              }}
+            >
+              <Bell />
+            </button>
+          )}
           {n && (
             <>
               <button
@@ -654,24 +846,28 @@ function App({ initial }: { initial: Library }) {
         {n ? (
           <main key={n.id}>
             <article>
-              <input
-                aria-label="筆記標題"
-                className="title"
-                placeholder="未命名筆記"
-                value={n.title}
-                onChange={(e) => patch(n.id, { title: e.target.value })}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    let first = document.querySelector<HTMLElement>('.rich')
-                    if (!first) {
-                      patch(n.id, { blocks: [block(), ...n.blocks] })
-                      requestAnimationFrame(() =>
-                        document.querySelector<HTMLElement>('.rich')?.focus(),
-                      )
-                    } else first.focus()
-                  }
-                }}
-              />
+              {privacyMode && n.private ? (
+                <div className="title maskedTitle">私密筆記（已遮蔽）</div>
+              ) : (
+                <input
+                  aria-label="筆記標題"
+                  className="title"
+                  placeholder="未命名筆記"
+                  value={n.title}
+                  onChange={(e) => patch(n.id, { title: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      let first = document.querySelector<HTMLElement>('.rich')
+                      if (!first) {
+                        patch(n.id, { blocks: [block(), ...n.blocks] })
+                        requestAnimationFrame(() =>
+                          document.querySelector<HTMLElement>('.rich')?.focus(),
+                        )
+                      } else first.focus()
+                    }
+                  }}
+                />
+              )}
               <div className="meta">
                 {n.tags.map((t) => (
                   <button className="tag" key={t} onClick={() => show('#' + t)}>
@@ -688,6 +884,7 @@ function App({ initial }: { initial: Library }) {
                 note={n}
                 items={items}
                 hide={p.hideDone}
+                privacyMode={privacyMode}
                 go={go}
                 update={(id, blocks) => patch(id, { blocks })}
                 busy={busy}
@@ -695,7 +892,7 @@ function App({ initial }: { initial: Library }) {
               {children(n.id).map((x) => (
                 <button className="childPage" key={x.id} onClick={() => go(x.id)}>
                   <FileText />
-                  {label(x)}
+                  {label(x, privacyMode)}
                   <ChevronRight />
                 </button>
               ))}
@@ -721,6 +918,8 @@ function App({ initial }: { initial: Library }) {
             </button>
           </header>
           {[
+            ['建立者', n.createdBy || 'Peter'],
+            ['修改者', n.updatedBy || 'Peter'],
             ['建立', when(n.created)],
             ['修改', when(n.updated)],
             ['字數', n.blocks.reduce((s, b) => s + b.text.length, 0)],
@@ -732,10 +931,57 @@ function App({ initial }: { initial: Library }) {
               <b>{v}</b>
             </p>
           ))}
-          <button onClick={() => open('移動')}>
-            <ArrowRightLeft />
-            移動筆記
-          </button>
+          <div className="infoActions">
+            <button onClick={() => patch(n.id, { locked: !n.locked })}>
+              {n.locked ? <Unlock /> : <Lock />}
+              {n.locked ? '解除鎖定' : '鎖定筆記'}
+            </button>
+            <button onClick={() => patch(n.id, { private: !n.private })}>
+              {n.private ? <ShieldOff /> : <Shield />}
+              {n.private ? '取消私密' : '設為私密'}
+            </button>
+            <button onClick={() => open('移動')}>
+              <ArrowRightLeft />
+              移動筆記
+            </button>
+          </div>
+          <div className="historyBox">
+            <h4>
+              <History />
+              版本歷史 ({revisions.length})
+            </h4>
+            {!revisions.length && <small>尚無版本紀錄</small>}
+            {revisions.slice(0, 20).map((rev, idx) => (
+              <div className="revItem" key={rev.revision}>
+                <div>
+                  <strong>{rev.summary}</strong>
+                  <small>
+                    {rev.actor.name} · {when(rev.at)}
+                  </small>
+                  {privacyMode && (rev.snapshot.private || rev.snapshot.blocks.some((b) => b.private || b.runs?.some((r) => r.privateId))) && (
+                    <small>（隱私模式已遮蔽內容）</small>
+                  )}
+                </div>
+                {idx > 0 && (
+                  <button
+                    title="還原此版本（建立新修訂）"
+                    onClick={async () => {
+                      try {
+                        const updatedLib = await home.restoreRevision(n.id, rev.revision)
+                        replaceLibrary(updatedLib)
+                        const nextRevs = await home.revisions(n.id)
+                        setRevisions(nextRevs)
+                      } catch {
+                        warn('無法還原指定版本。')
+                      }
+                    }}
+                  >
+                    <RotateCcw />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
       {ctx && menu && (
@@ -773,16 +1019,45 @@ function App({ initial }: { initial: Library }) {
             <Pin />
             {ctx.pinned ? '取消置頂' : '置頂'}
           </button>
+          <button
+            onClick={() => {
+              patch(ctx.id, { private: !ctx.private })
+              close()
+            }}
+          >
+            {ctx.private ? <ShieldOff /> : <Shield />}
+            {ctx.private ? '取消私密' : '設為私密'}
+          </button>
           {!ctx.folder && (
-            <button
-              onClick={() => {
-                prefs({ hideDone: !p.hideDone })
-                close()
-              }}
-            >
-              <Check />
-              {p.hideDone ? '顯示已完成' : '隱藏已完成'}
-            </button>
+            <>
+              <button
+                onClick={() => {
+                  patch(ctx.id, { locked: !ctx.locked })
+                  close()
+                }}
+              >
+                {ctx.locked ? <Unlock /> : <Lock />}
+                {ctx.locked ? '解除鎖定' : '鎖定筆記'}
+              </button>
+              <button
+                onClick={() => {
+                  patch(ctx.id, { archived: !ctx.archived })
+                  close()
+                }}
+              >
+                <Archive />
+                {ctx.archived ? '取消封存' : '封存'}
+              </button>
+              <button
+                onClick={() => {
+                  prefs({ hideDone: !p.hideDone })
+                  close()
+                }}
+              >
+                <Check />
+                {p.hideDone ? '顯示已完成' : '隱藏已完成'}
+              </button>
+            </>
           )}
           <button className="danger" onClick={() => remove(ctx)}>
             <Trash2 />
@@ -797,7 +1072,7 @@ function App({ initial }: { initial: Library }) {
             if (e.target === e.currentTarget) close()
           }}
         >
-          <div className="dialog" role="dialog" aria-label={dialog}>
+          <div className={'dialog' + (dialog === '設定' ? ' wideDialog' : '')} role="dialog" aria-label={dialog}>
             <header>
               <strong>{dialog}</strong>
               <button title="關閉" onClick={close}>
@@ -819,99 +1094,445 @@ function App({ initial }: { initial: Library }) {
                   {!hits.length && <p>找不到符合的筆記</p>}
                   {hits
                     .filter((h) => get(h.id) && (query || !h.block))
-                    .map((h) => (
-                      <button key={h.id + h.block} onClick={() => hit(h)}>
-                        <strong>{label(get(h.id)!)}</strong>
-                        <small>
-                          {h.block ? h.snippet : path(get(h.id)!).map(label).join(' / ')}
-                        </small>
-                      </button>
-                    ))}
+                    .map((h) => {
+                      const matchedNote = get(h.id)!
+                      const maskedSnippet = privacyMode && (h.hasPrivate || matchedNote.private)
+                      return (
+                        <button key={h.id + h.block} onClick={() => hit(h)}>
+                          <strong>{label(matchedNote, privacyMode)}</strong>
+                          <small>
+                            {maskedSnippet
+                              ? '████████（私密內容已遮蔽）'
+                              : h.block
+                                ? h.snippet
+                                : path(matchedNote)
+                                    .map((x) => label(x, privacyMode))
+                                    .join(' / ')}
+                          </small>
+                        </button>
+                      )
+                    })}
                 </div>
               </>
             )}
             {dialog === '設定' && (
               <>
-                <h3>外觀</h3>
-                <div className="choices">
-                  {(
-                    [
-                      ['system', Monitor, '跟隨系統'],
-                      ['light', Sun, '淺色'],
-                      ['dark', Moon, '深色'],
-                    ] as const
-                  ).map(([mode, I, name]) => (
-                    <button
-                      className={p.mode === mode ? 'active' : ''}
-                      key={mode}
-                      onClick={() => prefs({ mode })}
-                    >
-                      <I />
-                      {name}
-                    </button>
-                  ))}
-                </div>
-                <h3>
-                  <Palette />
-                  主色調
-                </h3>
-                <div className="palette">
-                  {Object.entries(colors).map(([name, c]) => (
-                    <button
-                      key={c}
-                      title={name}
-                      aria-label={name}
-                      style={{ background: c }}
-                      className={p.accent === c ? 'chosen' : ''}
-                      onClick={() => prefs({ accent: c })}
-                    >
-                      {p.accent === c && <Check />}
-                    </button>
-                  ))}
-                  <label title="自訂主色">
-                    <input
-                      type="color"
-                      aria-label="自訂主色"
-                      value={p.accent}
-                      onChange={(e) => prefs({ accent: e.target.value })}
-                    />
-                    自訂
-                  </label>
-                </div>
-                <div className="setting">
-                  <span>
-                    {Object.keys(colors).find(
-                      (k) => colors[k as keyof typeof colors] === p.accent,
-                    ) || '自訂'}
-                    　{p.accent.toUpperCase()}
-                  </span>
+                <div className="choices tabs">
                   <button
-                    onClick={() =>
-                      prefs({ accent: defaults.accent, mode: defaults.mode, width: defaults.width })
-                    }
+                    className={settingsTab === 'general' ? 'active' : ''}
+                    onClick={() => setSettingsTab('general')}
                   >
-                    <RotateCcw />
-                    重設外觀
+                    <Palette />
+                    一般
+                  </button>
+                  <button
+                    className={settingsTab === 'agents' ? 'active' : ''}
+                    onClick={() => {
+                      setSettingsTab('agents')
+                      void refreshAdminData()
+                    }}
+                  >
+                    <Bot />
+                    Agent 權限
+                  </button>
+                  <button
+                    className={settingsTab === 'audit' ? 'active' : ''}
+                    onClick={() => {
+                      setSettingsTab('audit')
+                      void home.notificationsReadAll().then(() => refreshAdminData())
+                    }}
+                  >
+                    <History />
+                    操作紀錄
+                    {pendingBatches.length > 0 && <span className="badge">{pendingBatches.length}</span>}
+                  </button>
+                  <button
+                    className={settingsTab === 'service' ? 'active' : ''}
+                    onClick={() => {
+                      setSettingsTab('service')
+                      void refreshAdminData()
+                    }}
+                  >
+                    <Server />
+                    API 服務
                   </button>
                 </div>
-                <div className="setting">
-                  <span>垃圾桶保留時間</span>
-                  <select
-                    aria-label="垃圾桶保留時間"
-                    value={p.retention}
-                    onChange={(e) => prefs({ retention: e.target.value === '30' ? 30 : 0 })}
-                  >
-                    <option value="30">30 天</option>
-                    <option value="0">永久保留</option>
-                  </select>
-                </div>
-                <div className="setting">
-                  <span>本機儲存</span>
-                  <button onClick={() => busy(home.folder())}>
-                    <FolderOpen />
-                    開啟資料目錄
-                  </button>
-                </div>
+
+                {settingsTab === 'general' && (
+                  <>
+                    <h3>外觀</h3>
+                    <div className="choices">
+                      {(
+                        [
+                          ['system', Monitor, '跟隨系統'],
+                          ['light', Sun, '淺色'],
+                          ['dark', Moon, '深色'],
+                        ] as const
+                      ).map(([mode, I, name]) => (
+                        <button
+                          className={p.mode === mode ? 'active' : ''}
+                          key={mode}
+                          onClick={() => prefs({ mode })}
+                        >
+                          <I />
+                          {name}
+                        </button>
+                      ))}
+                    </div>
+                    <h3>
+                      <Palette />
+                      主色調
+                    </h3>
+                    <div className="palette">
+                      {Object.entries(colors).map(([name, c]) => (
+                        <button
+                          key={c}
+                          title={name}
+                          aria-label={name}
+                          style={{ background: c }}
+                          className={p.accent === c ? 'chosen' : ''}
+                          onClick={() => prefs({ accent: c })}
+                        >
+                          {p.accent === c && <Check />}
+                        </button>
+                      ))}
+                      <label title="自訂主色">
+                        <input
+                          type="color"
+                          aria-label="自訂主色"
+                          value={p.accent}
+                          onChange={(e) => prefs({ accent: e.target.value })}
+                        />
+                        自訂
+                      </label>
+                    </div>
+                    <div className="setting">
+                      <span>
+                        {Object.keys(colors).find(
+                          (k) => colors[k as keyof typeof colors] === p.accent,
+                        ) || '自訂'}
+                        　{p.accent.toUpperCase()}
+                      </span>
+                      <button
+                        onClick={() =>
+                          prefs({ accent: defaults.accent, mode: defaults.mode, width: defaults.width })
+                        }
+                      >
+                        <RotateCcw />
+                        重設外觀
+                      </button>
+                    </div>
+                    <div className="setting">
+                      <span>垃圾桶保留時間</span>
+                      <select
+                        aria-label="垃圾桶保留時間"
+                        value={p.retention}
+                        onChange={(e) => prefs({ retention: e.target.value === '30' ? 30 : 0 })}
+                      >
+                        <option value="30">30 天</option>
+                        <option value="0">永久保留</option>
+                      </select>
+                    </div>
+                    <div className="setting">
+                      <span>本機儲存</span>
+                      <button onClick={() => busy(home.folder())}>
+                        <FolderOpen />
+                        開啟資料目錄
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {settingsTab === 'agents' && (
+                  <div className="adminPane">
+                    <h3>
+                      <KeyRound />
+                      新增 Agent 憑證
+                    </h3>
+                    <form
+                      className="agentForm"
+                      onSubmit={async (e) => {
+                        e.preventDefault()
+                        if (!agentName.trim()) return
+                        const created = await home.agentsCreate({
+                          name: agentName.trim(),
+                          role: agentRole,
+                          allowedFolders: agentFolder ? [agentFolder] : [],
+                          permissions: agentExtra,
+                        })
+                        setIssuedToken({ name: created.agent.name, token: created.token })
+                        setAgentName('')
+                        setAgentFolder('')
+                        setAgentExtra({})
+                        await refreshAdminData()
+                      }}
+                    >
+                      <div className="row">
+                        <input
+                          placeholder="Agent 名稱（例如 Codex、Claude Code）"
+                          value={agentName}
+                          onChange={(e) => setAgentName(e.target.value)}
+                        />
+                        <select
+                          aria-label="權限範本"
+                          value={agentRole}
+                          onChange={(e) => setAgentRole(e.target.value as RoleTemplate)}
+                        >
+                          {(Object.keys(roleLabels) as RoleTemplate[]).map((r) => (
+                            <option key={r} value={r}>
+                              {roleLabels[r]}
+                            </option>
+                          ))}
+                        </select>
+                        <button className="primary" disabled={!agentName.trim()}>
+                          建立
+                        </button>
+                      </div>
+                      <div className="row">
+                        <select
+                          aria-label="授權資料夾範圍"
+                          value={agentFolder}
+                          onChange={(e) => setAgentFolder(e.target.value)}
+                        >
+                          <option value="">全部非私密資料夾</option>
+                          {live
+                            .filter((x) => x.folder)
+                            .map((f) => (
+                              <option key={f.id} value={f.id}>
+                                僅限: {label(f, privacyMode)}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                      <div className="permGrid">
+                        {(
+                          [
+                            ['readHistory', '讀取版本歷史'],
+                            ['readTrash', '讀取垃圾桶'],
+                            ['createPrivate', '建立私密內容'],
+                            ['markPrivate', '標記為私密'],
+                            ['readPrivate', '讀取私密原文'],
+                            ['editPrivate', '修改私密內容'],
+                            ['unsetPrivate', '解除私密標記'],
+                            ['deletePrivate', '刪除私密內容'],
+                          ] as const
+                        ).map(([k, lbl]) => (
+                          <label key={k} className="permCheck">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(agentExtra[k])}
+                              onChange={(e) =>
+                                setAgentExtra((prev) => ({ ...prev, [k]: e.target.checked }))
+                              }
+                            />
+                            {lbl}
+                          </label>
+                        ))}
+                      </div>
+                    </form>
+
+                    {issuedToken && (
+                      <div className="tokenBox">
+                        <strong>{issuedToken.name} 憑證（僅顯示一次）</strong>
+                        <code>{issuedToken.token}</code>
+                        <button
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(issuedToken.token)
+                          }}
+                        >
+                          <Copy />
+                          複製憑證
+                        </button>
+                      </div>
+                    )}
+
+                    <h3>已登記 Agent ({agents.length})</h3>
+                    <div className="cardList">
+                      {!agents.length && <small>尚未建立任何 Agent 憑證</small>}
+                      {agents.map((a) => (
+                        <div className="itemCard" key={a.id}>
+                          <div>
+                            <strong>
+                              {a.name} · {roleLabels[a.role]}
+                              {a.revokedAt ? '（已撤銷）' : ''}
+                            </strong>
+                            <small>
+                              憑證 {a.tokenPrefix}
+                              {a.allowedFolders.length ? ` · 限定 ${a.allowedFolders.length} 個資料夾` : ''}
+                              {a.permissions.readPrivate ? ' · 可讀私密' : ''}
+                              {a.permissions.createPrivate ? ' · 可寫私密' : ''}
+                              {a.permissions.readHistory ? ' · 可查歷史' : ''}
+                            </small>
+                          </div>
+                          {!a.revokedAt && (
+                            <button
+                              className="danger"
+                              onClick={async () => {
+                                await home.agentsRevoke(a.id)
+                                await refreshAdminData()
+                              }}
+                            >
+                              <Ban />
+                              撤銷
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {settingsTab === 'audit' && (
+                  <div className="adminPane">
+                    {pendingBatches.length > 0 && (
+                      <>
+                        <h3>待本人確認的大量批次 ({pendingBatches.length})</h3>
+                        <div className="cardList">
+                          {pendingBatches.map((b) => (
+                            <div className="itemCard" key={b.id}>
+                              <div>
+                                <strong>
+                                  {b.actor.name} · {b.operations.length} 項操作 ({b.mode})
+                                </strong>
+                                <small>{when(b.at)}</small>
+                              </div>
+                              <div className="row">
+                                <button
+                                  className="primary"
+                                  onClick={async () => {
+                                    try {
+                                      const res = await home.batchApprove(b.id)
+                                      replaceLibrary(res.library)
+                                      await refreshAdminData()
+                                    } catch (e) {
+                                      warn(e instanceof Error ? e.message : '批次核准失敗')
+                                    }
+                                  }}
+                                >
+                                  核准執行
+                                </button>
+                                <button
+                                  className="danger"
+                                  onClick={async () => {
+                                    await home.batchReject(b.id)
+                                    await refreshAdminData()
+                                  }}
+                                >
+                                  拒絕
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    )}
+
+                    <h3>最近操作群組</h3>
+                    <div className="cardList">
+                      {!batches.filter((b) => b.status === 'committed' || b.status === 'partial').length && (
+                        <small>尚無已執行的操作群組</small>
+                      )}
+                      {batches
+                        .filter((b) => b.status === 'committed' || b.status === 'partial')
+                        .slice(0, 8)
+                        .map((b) => (
+                          <div className="itemCard" key={b.id}>
+                            <div>
+                              <strong>
+                                {b.actor.name} · {b.items.length} 項 ({b.status})
+                              </strong>
+                              <small>{when(b.at)}</small>
+                            </div>
+                            <button
+                              onClick={async () => {
+                                try {
+                                  const res = await home.batchUndo(b.id)
+                                  replaceLibrary(res.library)
+                                  await refreshAdminData()
+                                } catch (e) {
+                                  warn(e instanceof Error ? e.message : '復原失敗')
+                                }
+                              }}
+                            >
+                              <RotateCcw />
+                              復原
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+
+                    <h3>Agent 操作紀錄</h3>
+                    <div className="cardList">
+                      {!auditLogs.length && <small>尚無操作紀錄</small>}
+                      {auditLogs.slice(0, 30).map((a) => (
+                        <div className="itemCard" key={a.id}>
+                          <div>
+                            <strong>
+                              [{a.outcome}] {a.actor.name} · {a.action}
+                            </strong>
+                            <small>
+                              {a.summary} · {when(a.at)}
+                            </small>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {settingsTab === 'service' && (
+                  <div className="adminPane">
+                    <div className="setting">
+                      <span>本機核心服務狀態</span>
+                      <strong>{serviceInfo?.running ? `運行中 (PID ${serviceInfo.pid})` : '已停止'}</strong>
+                    </div>
+                    {serviceInfo?.running && (
+                      <>
+                        <div className="setting">
+                          <span>REST API 位址</span>
+                          <code>{serviceInfo.baseUrl}</code>
+                        </div>
+                        <div className="setting">
+                          <span>OpenAPI 規格</span>
+                          <code>{serviceInfo.openApiUrl}</code>
+                        </div>
+                      </>
+                    )}
+                    <div className="setting">
+                      <span>MCP Stdio 啟動指令</span>
+                      <code>node build/mcp.cjs</code>
+                    </div>
+                    <div className="setting">
+                      <span>CLI 命令列</span>
+                      <code>node build/cli.cjs capabilities --json</code>
+                    </div>
+                    <div className="setting">
+                      <span>服務控制（關閉視窗後核心仍可獨立運作）</span>
+                      {serviceInfo?.running ? (
+                        <button
+                          className="danger"
+                          onClick={async () => {
+                            await flush().catch(() => {})
+                            const info = await home.serviceStop()
+                            setServiceInfo(info)
+                          }}
+                        >
+                          停止核心服務
+                        </button>
+                      ) : (
+                        <button
+                          className="primary"
+                          onClick={async () => {
+                            const info = await home.serviceStart()
+                            setServiceInfo(info)
+                          }}
+                        >
+                          啟動核心服務
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </>
             )}
             {dialog === '移動' && target && (
@@ -922,7 +1543,9 @@ function App({ initial }: { initial: Library }) {
                   .map((x) => (
                     <button key={x.id} onClick={() => move(target, x.id)}>
                       {x.folder ? <Folder /> : <FileText />}
-                      {path(x).map(label).join(' / ')}
+                      {path(x)
+                        .map((i) => label(i, privacyMode))
+                        .join(' / ')}
                     </button>
                   ))}
               </div>
@@ -990,6 +1613,7 @@ function App({ initial }: { initial: Library }) {
     </div>
   )
 }
+
 home
   .load()
   .then((initial) => root.render(<App initial={initial} />))

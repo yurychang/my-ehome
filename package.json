@@ -1,16 +1,23 @@
 {
   "name": "my-ehome",
   "productName": "My EHome",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "build/main.cjs",
+  "bin": {
+    "ehome": "build/cli.cjs"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "start": "npm run build && electron .",
+    "daemon": "npm run build && node build/daemon.cjs",
+    "mcp": "npm run build && node build/mcp.cjs",
+    "cli": "npm run build && node build/cli.cjs",
     "check": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "smoke": "npm run build && node tests/smoke.mjs",
+    "smoke:p2": "npm run build && node tests/smoke-phase2.mjs",
     "package": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {

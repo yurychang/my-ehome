@@ -28,6 +28,9 @@ import {
   ListOrdered,
   Type,
   FileText,
+  EyeOff,
+  Shield,
+  ShieldOff,
 } from 'lucide-react'
 import {
   types,
@@ -38,10 +41,14 @@ import {
   groupEnd,
   reorder,
   label,
+  runsToHtml,
   type Kind,
   type Entry,
   type Block,
+  type Mark,
+  type Run,
 } from './model'
+
 const icons = {
   p: Type,
   h1: Heading1,
@@ -59,6 +66,7 @@ const icons = {
   file: File,
   image: Image,
 }
+
 function clean(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
     const el = document.createElement('span')
@@ -68,12 +76,77 @@ function clean(node: Node): string {
   const name = node.nodeName.toLowerCase()
   if (name === 'br') return '<br>'
   const body = Array.from(node.childNodes, clean).join('')
+  if (name === 'mark') {
+    const pid = (node as HTMLElement).getAttribute('data-private')
+    if (pid && body) {
+      const safe = pid.replace(/[^a-zA-Z0-9_-]/g, '')
+      return `<mark data-private="${safe}" title="私密區段，未授權的 Agent 無法讀取">${body}</mark>`
+    }
+    return body
+  }
   return ['b', 'i', 'u', 's', 'strong', 'em', 'strike'].includes(name)
     ? '<' + name + '>' + body + '</' + name + '>'
     : body
 }
+
+function domToRuns(node: Node, privateId?: string, marks: Mark[] = []): Run[] {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const text = node.textContent || ''
+    if (!text) return []
+    return [
+      {
+        text,
+        ...(privateId ? { privateId } : {}),
+        ...(marks.length ? { marks: [...marks] } : {}),
+      },
+    ]
+  }
+  const name = node.nodeName.toLowerCase()
+  if (name === 'br') {
+    return [
+      {
+        text: '\n',
+        ...(privateId ? { privateId } : {}),
+        ...(marks.length ? { marks: [...marks] } : {}),
+      },
+    ]
+  }
+  let nextPriv = privateId
+  const nextMarks = [...marks]
+  if (name === 'mark') {
+    const pid = (node as HTMLElement).getAttribute('data-private')
+    if (pid) nextPriv = pid
+  } else if (name === 'b' || name === 'strong') {
+    if (!nextMarks.includes('b')) nextMarks.push('b')
+  } else if (name === 'i' || name === 'em') {
+    if (!nextMarks.includes('i')) nextMarks.push('i')
+  } else if (name === 'u') {
+    if (!nextMarks.includes('u')) nextMarks.push('u')
+  } else if (name === 's' || name === 'strike') {
+    if (!nextMarks.includes('s')) nextMarks.push('s')
+  }
+
+  const out: Run[] = []
+  for (const child of Array.from(node.childNodes)) {
+    for (const r of domToRuns(child, nextPriv, nextMarks)) {
+      const prev = out.at(-1)
+      if (
+        prev &&
+        prev.privateId === r.privateId &&
+        JSON.stringify(prev.marks || []) === JSON.stringify(r.marks || [])
+      ) {
+        prev.text += r.text
+      } else {
+        out.push(r)
+      }
+    }
+  }
+  return out
+}
+
 function Rich({
   b,
+  privacyMode,
   save,
   split,
   remove,
@@ -81,6 +154,7 @@ function Rich({
   indent,
 }: {
   b: Block
+  privacyMode: boolean
   save: (p: Partial<Block>) => void
   split: (a: Partial<Block>, z: Partial<Block>) => void
   remove: () => void
@@ -91,10 +165,26 @@ function Rich({
   useLayoutEffect(() => {
     const el = ref.current!
     if (document.activeElement !== el) {
-      if (b.html) el.innerHTML = clean(new DOMParser().parseFromString(b.html, 'text/html').body)
-      else el.textContent = b.text
+      if (b.html) {
+        el.innerHTML = clean(new DOMParser().parseFromString(b.html, 'text/html').body)
+      } else if (b.runs?.some((r) => r.privateId || r.marks?.length)) {
+        el.innerHTML = clean(new DOMParser().parseFromString(runsToHtml(b.runs), 'text/html').body)
+      } else {
+        el.textContent = b.text
+      }
     }
-  }, [b.id, b.text, b.html])
+  }, [b.id, b.text, b.html, b.runs, privacyMode])
+
+  const syncFromEl = (el: HTMLElement) => {
+    const runs = domToRuns(el)
+    const text = el.innerText.replace(/\n$/, '')
+    save({
+      html: clean(el),
+      text,
+      ...(runs.some((r) => r.privateId) ? { runs } : { runs: undefined }),
+    })
+  }
+
   return (
     <div
       ref={ref}
@@ -111,10 +201,7 @@ function Rich({
       contentEditable
       suppressContentEditableWarning
       spellCheck={false}
-      onInput={(e) => {
-        const el = e.currentTarget
-        save({ html: clean(el), text: el.innerText.replace(/\n$/, '') })
-      }}
+      onInput={(e) => syncFromEl(e.currentTarget)}
       onPaste={(e) => {
         if (!e.clipboardData.files.length) {
           e.preventDefault()
@@ -145,15 +232,26 @@ function Rich({
           r.setEnd(el, el.childNodes.length)
           const rest = document.createElement('div')
           rest.append(r.extractContents())
+          const leftRuns = domToRuns(el)
+          const rightRuns = domToRuns(rest)
           split(
-            { text: el.innerText, html: clean(el) },
-            { text: rest.textContent || '', html: clean(rest) },
+            {
+              text: el.innerText,
+              html: clean(el),
+              ...(leftRuns.some((x) => x.privateId) ? { runs: leftRuns } : { runs: undefined }),
+            },
+            {
+              text: rest.textContent || '',
+              html: clean(rest),
+              ...(rightRuns.some((x) => x.privateId) ? { runs: rightRuns } : { runs: undefined }),
+            },
           )
         }
       }}
     />
   )
 }
+
 function Grid({ b, save }: { b: Block; save: (p: Partial<Block>) => void }) {
   const cells = b.cells!
   const update = (cells: string[][]) => save({ cells })
@@ -196,31 +294,41 @@ function Grid({ b, save }: { b: Block; save: (p: Partial<Block>) => void }) {
     </div>
   )
 }
+
 type Props = {
   note: Entry
   items: Entry[]
   hide: boolean
+  privacyMode: boolean
   update: (id: string, blocks: Block[]) => void
   go: (id: string) => void
   busy: (job: Promise<void>) => void
 }
+
 type Menu = { x: number; y: number; id: string; action: 'insert' | 'edit' | 'link' }
-export function Editor({ note, items, hide, update, go, busy }: Props) {
+
+export function Editor({ note, items, hide, privacyMode, update, go, busy }: Props) {
   const bs = note.blocks
   const current = useRef(bs)
   current.current = bs
   const [menu, setMenu] = useState<Menu | null>(null),
-    [format, setFormat] = useState<{ x: number; y: number } | null>(null)
+    [format, setFormat] = useState<{ x: number; y: number; blockId: string; isPrivate: boolean } | null>(null)
   const picker = useRef<HTMLInputElement>(null),
     anchor = useRef(''),
     drag = useRef(''),
     root = useRef<HTMLDivElement>(null)
   const [drop, setDrop] = useState(''),
     [filter, setFilter] = useState('')
+
   function dismiss() {
     setMenu(null)
     setFormat(null)
   }
+
+  useEffect(() => {
+    if (privacyMode) dismiss()
+  }, [privacyMode])
+
   useEffect(() => {
     const outside = (e: Event) => {
       if (!(e.target as Element).closest?.('.float')) dismiss()
@@ -249,13 +357,16 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
       document.removeEventListener('scroll', scroll, true)
     }
   }, [])
+
   function set(next: Block[]) {
     current.current = normalize(next)
     update(note.id, current.current)
   }
+
   function patch(id: string, p: Partial<Block>) {
     set(current.current.map((b) => (b.id === id ? { ...b, ...p, revision: uid() } : b)))
   }
+
   function open(el: HTMLElement, id: string, action: Menu['action']) {
     const rect = el.getBoundingClientRect()
     setFilter('')
@@ -266,10 +377,12 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
       action,
     })
   }
+
   const pending = useRef<{ id: string; last: boolean } | null>(null)
   function focus(id: string, last = false) {
     pending.current = { id, last }
   }
+
   useLayoutEffect(() => {
     if (!pending.current) return
     const { id, last } = pending.current
@@ -287,6 +400,7 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
       sel?.addRange(r)
     }
   })
+
   function insert(id: string, add: Block[], replace = false) {
     const next = current.current.slice(),
       i = next.findIndex((b) => b.id === id)
@@ -296,6 +410,7 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
     dismiss()
     focus(add[0].id)
   }
+
   function attach(files: File[], id: string) {
     if (!files.length) return
     busy(
@@ -310,6 +425,7 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
       })(),
     )
   }
+
   function choose(k: Kind, id: string) {
     if (k === 'link') {
       setMenu((m) => m && { ...m, action: 'link' })
@@ -325,6 +441,7 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
     }
     insert(id, [block(k)], true)
   }
+
   function remove(i: number) {
     const next = bs.slice()
     next.splice(i, groupEnd(bs, i) - i)
@@ -333,6 +450,7 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
     dismiss()
     focus(next[Math.max(0, i - 1)].id, true)
   }
+
   function indent(i: number, delta: number) {
     const b = bs[i],
       end = groupEnd(bs, i)
@@ -347,23 +465,74 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
     dismiss()
     focus(b.id, true)
   }
+
   function selected() {
+    if (privacyMode) return
     const s = getSelection()
     if (!s?.rangeCount || s.isCollapsed) return
     const r = s.getRangeAt(0),
       rect = r.getBoundingClientRect()
     if (!root.current?.contains(r.commonAncestorContainer)) return
+    const containerEl =
+      r.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+        ? (r.commonAncestorContainer as Element)
+        : r.commonAncestorContainer.parentElement
+    const richEl = containerEl?.closest<HTMLElement>('[data-block]')
+    const blockId = richEl?.dataset.block || ''
+    if (!blockId) return
+    const insideMark = Boolean(containerEl?.closest('mark[data-private]'))
     setFormat({
-      x: Math.min(innerWidth - 164, Math.max(6, rect.left)),
+      x: Math.min(innerWidth - 230, Math.max(6, rect.left)),
       y: Math.max(6, rect.top - 46),
+      blockId,
+      isPrivate: insideMark,
     })
   }
+
+  function toggleInlinePrivate() {
+    if (!format) return
+    const s = getSelection()
+    if (!s?.rangeCount || s.isCollapsed) return
+    const r = s.getRangeAt(0)
+    const row = document.getElementById('b' + format.blockId)
+    const rich = row?.querySelector<HTMLElement>('.rich')
+    if (!rich || !rich.contains(r.commonAncestorContainer)) return
+
+    const containerEl =
+      r.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+        ? (r.commonAncestorContainer as Element)
+        : r.commonAncestorContainer.parentElement
+    const existingMark = containerEl?.closest('mark[data-private]')
+
+    if (existingMark && rich.contains(existingMark)) {
+      // Unwrap private mark
+      const parent = existingMark.parentNode!
+      while (existingMark.firstChild) parent.insertBefore(existingMark.firstChild, existingMark)
+      parent.removeChild(existingMark)
+    } else {
+      const frag = r.extractContents()
+      const mark = document.createElement('mark')
+      mark.setAttribute('data-private', 's_' + uid().slice(0, 8))
+      mark.setAttribute('title', '私密區段，未授權的 Agent 無法讀取')
+      mark.appendChild(frag)
+      r.insertNode(mark)
+    }
+    s.removeAllRanges()
+    const runs = domToRuns(rich)
+    patch(format.blockId, {
+      html: clean(rich),
+      text: rich.innerText.replace(/\n$/, ''),
+      ...(runs.some((x) => x.privateId) ? { runs } : { runs: undefined }),
+    })
+    setFormat(null)
+  }
+
   const mi = bs.findIndex((b) => b.id === menu?.id)
   const available = (Object.keys(types) as Kind[]).filter(
     (k) => types[k].includes(filter) || k.includes(filter.toLowerCase()),
   )
   const links = items.filter(
-    (x) => !x.folder && !x.deletedAt && x.id !== note.id && label(x).includes(filter),
+    (x) => !x.folder && !x.deletedAt && x.id !== note.id && label(x, privacyMode).includes(filter),
   )
   function link(id: string) {
     insert(menu!.id, [{ ...block('link'), target: id }], true)
@@ -379,10 +548,11 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
     document.addEventListener('paste', onPaste)
     return () => document.removeEventListener('paste', onPaste)
   })
+
   return (
     <div
       ref={root}
-      className="blocks"
+      className={'blocks' + (privacyMode ? ' privacy-mode' : '')}
       onMouseUp={() => setTimeout(selected, 0)}
       onKeyUp={(e) => {
         if (e.shiftKey) selected()
@@ -432,13 +602,18 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
         if (hide && b.type === 'check' && b.checked) return null
         const target = items.find((n) => n.id === b.target && !n.deletedAt)
         const save = (p: Partial<Block>) => patch(b.id, p)
+        const maskedWhole = Boolean(privacyMode && (b.private || note.private))
         return (
           <div
             key={b.id}
             data-block={b.id}
             id={'b' + b.id}
             className={
-              'block ' + b.type + (drop === b.id ? ' over' : '') + (b.checked ? ' done' : '')
+              'block ' +
+              b.type +
+              (drop === b.id ? ' over' : '') +
+              (b.checked ? ' done' : '') +
+              (b.private ? ' privateBlock' : '')
             }
             style={{ marginLeft: Math.min(b.depth * 23, 290) }}
           >
@@ -458,83 +633,105 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
                 <GripVertical />
               </button>
             </div>
-            {b.type === 'check' && (
-              <input
-                type="checkbox"
-                aria-label="切換勾選"
-                checked={!!b.checked}
-                ref={(el) => {
-                  if (el)
-                    el.indeterminate =
-                      !b.checked && bs.slice(i + 1, groupEnd(bs, i)).some((x) => x.checked)
-                }}
-                onChange={() => set(toggle(bs, i))}
-              />
-            )}
-            {b.type === 'bullet' && <span>•</span>}
-            {b.type === 'number' && <span>{number}.</span>}
-            {b.type === 'link' ? (
-              <button
-                className="reference"
-                disabled={!target}
-                onClick={() => target && go(target.id)}
-              >
-                <Link2 />
-                {target ? label(target) : '來源筆記已刪除'}
-              </button>
-            ) : b.type === 'table' ? (
-              <Grid b={b} save={save} />
-            ) : b.type === 'line' ? (
-              <hr />
-            ) : b.asset ? (
-              <figure>
-                {b.type === 'image' && (
-                  <img
-                    draggable={false}
-                    src={'ehome-asset://' + b.asset.hash + '/original'}
-                    alt={b.asset.name}
-                  />
-                )}
-                <button title="另存原始檔" onClick={() => busy(window.home.download(b.asset!))}>
-                  <FileDown />
-                  {b.asset.name}
-                </button>
-              </figure>
+            {maskedWhole ? (
+              <div className="privateMask" aria-label="私密內容已遮蔽">
+                <EyeOff />
+                <span>
+                  {b.type === 'image'
+                    ? '私密圖片已遮蔽'
+                    : b.type === 'file'
+                      ? '私密附件已遮蔽'
+                      : '私密區塊已遮蔽'}
+                </span>
+              </div>
             ) : (
               <>
-                <Rich
-                  b={b}
-                  save={save}
-                  menu={(el) => open(el, b.id, 'insert')}
-                  indent={(d) => indent(i, d)}
-                  remove={() => {
-                    if (b.type !== 'p') save({ type: 'p', checked: false, depth: 0 })
-                    else if (bs.length > 1) remove(i)
-                  }}
-                  split={(left, right) => {
-                    if (!b.text && ['check', 'bullet', 'number'].includes(b.type)) {
-                      save({ type: 'p', depth: 0, checked: false })
-                      return
-                    }
-                    const n = {
-                      ...block(['check', 'bullet', 'number'].includes(b.type) ? b.type : 'p'),
-                      depth: b.depth,
-                      ...right,
-                    }
-                    const next = bs.slice()
-                    next.splice(i, 1, { ...b, ...left, revision: uid() }, n)
-                    set(next)
-                    focus(n.id)
-                  }}
-                />
-                {b.type === 'url' && (
+                {b.type === 'check' && (
+                  <input
+                    type="checkbox"
+                    aria-label="切換勾選"
+                    checked={!!b.checked}
+                    ref={(el) => {
+                      if (el)
+                        el.indeterminate =
+                          !b.checked && bs.slice(i + 1, groupEnd(bs, i)).some((x) => x.checked)
+                    }}
+                    onChange={() => set(toggle(bs, i))}
+                  />
+                )}
+                {b.type === 'bullet' && <span>•</span>}
+                {b.type === 'number' && <span>{number}.</span>}
+                {b.type === 'link' ? (
                   <button
-                    title="在瀏覽器開啟"
-                    disabled={!/^https?:\/\//i.test(b.text)}
-                    onClick={() => busy(window.home.open(b.text))}
+                    className="reference"
+                    disabled={!target}
+                    onClick={() => target && go(target.id)}
                   >
-                    <ExternalLink />
+                    <Link2 />
+                    {target ? label(target, privacyMode) : '來源筆記已刪除'}
                   </button>
+                ) : b.type === 'table' ? (
+                  <Grid b={b} save={save} />
+                ) : b.type === 'line' ? (
+                  <hr />
+                ) : b.asset ? (
+                  <figure>
+                    {b.private && (
+                      <span className="privateBadge" title="未授權的 Agent 無法存取此附件">
+                        <Shield />
+                        私密{b.type === 'image' ? '圖片' : '附件'}
+                      </span>
+                    )}
+                    {b.type === 'image' && (
+                      <img
+                        draggable={false}
+                        src={'ehome-asset://' + b.asset.hash + '/original'}
+                        alt={b.asset.name}
+                      />
+                    )}
+                    <button title="另存原始檔" onClick={() => busy(window.home.download(b.asset!))}>
+                      <FileDown />
+                      {b.asset.name}
+                    </button>
+                  </figure>
+                ) : (
+                  <>
+                    <Rich
+                      b={b}
+                      privacyMode={privacyMode}
+                      save={save}
+                      menu={(el) => open(el, b.id, 'insert')}
+                      indent={(d) => indent(i, d)}
+                      remove={() => {
+                        if (b.type !== 'p') save({ type: 'p', checked: false, depth: 0 })
+                        else if (bs.length > 1) remove(i)
+                      }}
+                      split={(left, right) => {
+                        if (!b.text && ['check', 'bullet', 'number'].includes(b.type)) {
+                          save({ type: 'p', depth: 0, checked: false })
+                          return
+                        }
+                        const n = {
+                          ...block(['check', 'bullet', 'number'].includes(b.type) ? b.type : 'p'),
+                          depth: b.depth,
+                          ...right,
+                        }
+                        const next = bs.slice()
+                        next.splice(i, 1, { ...b, ...left, revision: uid() }, n)
+                        set(next)
+                        focus(n.id)
+                      }}
+                    />
+                    {b.type === 'url' && (
+                      <button
+                        title="在瀏覽器開啟"
+                        disabled={!/^https?:\/\//i.test(b.text)}
+                        onClick={() => busy(window.home.open(b.text))}
+                      >
+                        <ExternalLink />
+                      </button>
+                    )}
+                  </>
                 )}
               </>
             )}
@@ -548,7 +745,7 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
         <Plus />
         新增區塊
       </button>
-      {format && (
+      {format && !privacyMode && (
         <div
           className="float formatting"
           style={{ left: format.x, top: format.y }}
@@ -565,6 +762,15 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
               <Icon />
             </button>
           ))}
+          <span className="sep" />
+          <button
+            className={format.isPrivate ? 'active' : ''}
+            title={format.isPrivate ? '解除私密標記' : '設為私密區段'}
+            onClick={toggleInlinePrivate}
+          >
+            {format.isPrivate ? <ShieldOff /> : <Shield />}
+            <span>{format.isPrivate ? '解除私密' : '設為私密'}</span>
+          </button>
         </div>
       )}
       {menu && (
@@ -604,6 +810,15 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
                   </button>
                 </>
               )}
+              <button
+                onClick={() => {
+                  patch(bs[mi].id, { private: !bs[mi].private })
+                  dismiss()
+                }}
+              >
+                {bs[mi].private ? <ShieldOff /> : <Shield />}
+                {bs[mi].private ? '取消區塊私密' : '將區塊設為私密'}
+              </button>
               <button className="danger" onClick={() => remove(mi)}>
                 <Trash2 />
                 刪除區塊
@@ -630,7 +845,7 @@ export function Editor({ note, items, hide, update, go, busy }: Props) {
                   links.map((n) => (
                     <button key={n.id} onClick={() => link(n.id)}>
                       <FileText />
-                      {label(n)}
+                      {label(n, privacyMode)}
                     </button>
                   ))
                 ) : (

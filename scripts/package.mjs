@@ -19,6 +19,7 @@ writeFileSync(
     productName: pkg.productName,
     version: pkg.version,
     main: pkg.main,
+    bin: pkg.bin,
   }),
 )
 for (const lib of ['react', 'react-dom', 'scheduler', 'lucide-react']) {
