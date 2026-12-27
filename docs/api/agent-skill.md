@@ -61,6 +61,13 @@ node build/cli.cjs block replace-text <noteId> <blockId> --match "中午" --with
 node build/cli.cjs batch apply changes.json --mode dry_run --json
 node build/cli.cjs batch apply changes.json --mode atomic --json
 node build/cli.cjs batch undo <batchId> --json
+
+# 格式交換（自動套用授權與隱私投影，絕不包含未授權私密原文或私密附件）
+node build/cli.cjs export markdown --out notes.md --json
+node build/cli.cjs export json --out notes.json --json
+node build/cli.cjs export zip --out notes.zip --json
+node build/cli.cjs import json notes.json --dry-run --json
+node build/cli.cjs import zip notes.zip --policy keep_both --json
 ```
 
 ### CLI 結束碼

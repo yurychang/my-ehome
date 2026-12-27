@@ -47,7 +47,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         if (
           next !== undefined &&
           !next.startsWith('--') &&
-          !['json', 'help', 'stdin', 'private', 'archived', 'include-trash'].includes(key)
+          !['json', 'help', 'stdin', 'private', 'archived', 'include-trash', 'dry-run'].includes(key)
         ) {
           flags[key] = next
           i++
@@ -88,6 +88,8 @@ function printHelp(topic?: string) {
   asset upload|info|download                  附件操作
   revision list|read|restore                  版本歷史與還原
   batch apply|status|undo                     批次預覽、執行與復原
+  export <markdown|json|zip> [--out FILE]     依授權投影匯出筆記
+  import <markdown|json|zip> <FILE>           預覽或匯入筆記（--dry-run, --policy）
   auth set-profile|status                     設定本機 Agent 憑證（由標準輸入讀取）
   service status|start|stop                   本機核心常駐服務控制
 
@@ -436,6 +438,50 @@ async function run() {
         printHelp('batch')
         process.exit(2)
       }
+    } else if (cmd === 'export') {
+      const fmt = positionals[1] || 'json'
+      const noteIds =
+        typeof flags.notes === 'string'
+          ? flags.notes
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+      res = await apiRequest(baseUrl, token, 'POST', '/api/v1/exports', {
+        body: { format: fmt, noteIds, includeTrash: Boolean(flags['include-trash']) },
+      })
+      if (res.ok && typeof flags.out === 'string') {
+        const d = res.data as { dataBase64?: string; filename?: string; noteCount?: number; assetCount?: number }
+        if (d.dataBase64) {
+          writeFileSync(flags.out, Buffer.from(d.dataBase64, 'base64'))
+        }
+        out({ ok: true, out: flags.out, format: fmt, noteCount: d.noteCount, assetCount: d.assetCount }, asJson)
+        process.exit(0)
+      }
+    } else if (cmd === 'import') {
+      const fmt = positionals[1] || 'json'
+      const filePath = positionals[2]
+      let dataBase64: string
+      let filename: string | undefined
+      if (filePath === '-' || flags.stdin) {
+        dataBase64 = Buffer.from(await readStdinText(), 'utf8').toString('base64')
+      } else if (filePath) {
+        dataBase64 = readFileSync(filePath).toString('base64')
+        filename = basename(filePath)
+      } else {
+        process.stderr.write('請指定要匯入的檔案路徑或使用 --stdin。\n')
+        process.exit(2)
+      }
+      res = await apiRequest(baseUrl, token, 'POST', '/api/v1/imports', {
+        body: {
+          format: fmt,
+          dataBase64,
+          policy: typeof flags.policy === 'string' ? flags.policy : 'keep_both',
+          targetFolderId: typeof flags.folder === 'string' ? flags.folder : undefined,
+          dryRun: Boolean(flags['dry-run']),
+          filename,
+        },
+      })
     } else {
       process.stderr.write(`未知命令: ${cmd}\n`)
       process.exit(2)

@@ -28,6 +28,30 @@ const api: Bridge = {
   serviceInfo: () => ipcRenderer.invoke('service-info'),
   serviceStop: () => ipcRenderer.invoke('service-stop'),
   serviceStart: () => ipcRenderer.invoke('service-start'),
+  // Phase 3
+  syncGetConfig: () => ipcRenderer.invoke('sync-get-config'),
+  syncStatus: () => ipcRenderer.invoke('sync-status'),
+  syncPreview: (cfg) => ipcRenderer.invoke('sync-preview', cfg),
+  syncConnect: (cfg, mode) => ipcRenderer.invoke('sync-connect', cfg, mode),
+  syncDisconnect: () => ipcRenderer.invoke('sync-disconnect'),
+  syncRun: () => ipcRenderer.invoke('sync-run'),
+  syncPause: () => ipcRenderer.invoke('sync-pause'),
+  syncResume: () => ipcRenderer.invoke('sync-resume'),
+  syncUpdateOptions: (patch) => ipcRenderer.invoke('sync-update-options', patch),
+  syncConflicts: () => ipcRenderer.invoke('sync-conflicts'),
+  syncResolveConflict: (id, resolution) => ipcRenderer.invoke('sync-resolve-conflict', id, resolution),
+  syncRecoveryPoints: () => ipcRenderer.invoke('sync-recovery-points'),
+  syncRestoreRecoveryPoint: (id) => ipcRenderer.invoke('sync-restore-recovery-point', id),
+  syncDownloadAsset: (hash) => ipcRenderer.invoke('sync-download-asset', hash),
+  syncPickFolder: () => ipcRenderer.invoke('sync-pick-folder'),
+  assetLocalStatus: (hashes) => ipcRenderer.invoke('asset-local-status', hashes),
+  externalIssues: () => ipcRenderer.invoke('external-issues'),
+  externalDismissIssue: (id) => ipcRenderer.invoke('external-dismiss-issue', id),
+  rebuildIndex: () => ipcRenderer.invoke('rebuild-index'),
+  exportFile: (format) => ipcRenderer.invoke('export-file', format),
+  importPickAndPreview: () => ipcRenderer.invoke('import-pick-preview'),
+  importExecute: (filePath, format, policy) =>
+    ipcRenderer.invoke('import-execute', filePath, format, policy),
 }
 
 contextBridge.exposeInMainWorld('home', api)

@@ -44,6 +44,11 @@ import {
   Server,
   KeyRound,
   Ban,
+  Cloud,
+  CloudOff,
+  AlertTriangle,
+  HardDriveDownload,
+  Download,
 } from 'lucide-react'
 import {
   defaults,
@@ -62,15 +67,21 @@ import {
   type AuditEntry,
   type BatchRecord,
   type Entry,
+  type ExternalIssue,
   type Prefs,
   type Library,
   type Hit,
   type NotificationItem,
+  type RecoveryPoint,
   type RevisionRecord,
   type RoleTemplate,
   type ServiceInfo,
+  type SyncConfigSummary,
+  type SyncConflict,
+  type SyncStatus,
 } from './model'
 import { Editor } from './editor'
+import { SyncTab, ExchangeTab } from './sync-ui'
 import './app.css'
 
 const home = window.home,
@@ -114,7 +125,9 @@ function App({ initial }: { initial: Library }) {
   const [status, setStatus] = useState('已儲存'),
     [warning, warn] = useState('')
   const [dialog, modal] = useState(''),
-    [settingsTab, setSettingsTab] = useState<'general' | 'agents' | 'audit' | 'service'>('general'),
+    [settingsTab, setSettingsTab] = useState<
+      'general' | 'sync' | 'exchange' | 'agents' | 'audit' | 'service'
+    >('general'),
     [panel, show] = useState(''),
     [sidebar, side] = useState(true)
   const [query, querySet] = useState(''),
@@ -137,6 +150,14 @@ function App({ initial }: { initial: Library }) {
   const [agentRole, setAgentRole] = useState<RoleTemplate>('editor')
   const [agentFolder, setAgentFolder] = useState('')
   const [agentExtra, setAgentExtra] = useState<Partial<AgentPermissions>>({})
+
+  // Phase 3 state
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null)
+  const [syncConfig, setSyncConfig] = useState<SyncConfigSummary | null>(null)
+  const [syncConflicts, setSyncConflicts] = useState<SyncConflict[]>([])
+  const [recoveryPoints, setRecoveryPoints] = useState<RecoveryPoint[]>([])
+  const [externalIssues, setExternalIssues] = useState<ExternalIssue[]>([])
+  const knownLibVersion = useRef(0)
 
   const drag = useRef(''),
     timer = useRef(0),
@@ -260,18 +281,29 @@ function App({ initial }: { initial: Library }) {
 
   async function refreshAdminData() {
     try {
-      const [ag, au, bt, nt, sv] = await Promise.all([
+      const [ag, au, bt, nt, sv, ss, sc, cf, rp, ei] = await Promise.all([
         home.agentsList(),
         home.auditList(100),
         home.batchesList(),
         home.notificationsList(),
         home.serviceInfo(),
+        home.syncStatus(),
+        home.syncGetConfig(),
+        home.syncConflicts(),
+        home.syncRecoveryPoints(),
+        home.externalIssues(),
       ])
       setAgents(ag)
       setAuditLogs(au)
       setBatches(bt)
       setNotifications(nt)
       setServiceInfo(sv)
+      setSyncStatus(ss)
+      setSyncConfig(sc)
+      setSyncConflicts(cf)
+      setRecoveryPoints(rp)
+      setExternalIssues(ei)
+      if (ss.libraryVersion) knownLibVersion.current = ss.libraryVersion
     } catch {
       // ignore when core is stopped
     }
@@ -431,6 +463,30 @@ function App({ initial }: { initial: Library }) {
     document.addEventListener('pointerdown', (e) => {
       if (!(e.target as Element).closest('.options')) menuSet(null)
     })
+    // Lightweight poll for external JSON edits or background sync completions (never overwrites unsaved local drafts)
+    const syncPoll = window.setInterval(async () => {
+      try {
+        const st = await home.syncStatus()
+        setSyncStatus(st)
+        if (
+          st.libraryVersion &&
+          knownLibVersion.current &&
+          st.libraryVersion !== knownLibVersion.current &&
+          saved.current === latest.current &&
+          !writing.current
+        ) {
+          knownLibVersion.current = st.libraryVersion
+          const fresh = await home.load()
+          replaceLibrary(fresh)
+        } else if (st.libraryVersion && !knownLibVersion.current) {
+          knownLibVersion.current = st.libraryVersion
+        }
+      } catch {}
+    }, 1200)
+    return () => {
+      clearInterval(syncPoll)
+      document.removeEventListener('keydown', key)
+    }
   }, [])
 
   useEffect(() => {
@@ -780,6 +836,38 @@ function App({ initial }: { initial: Library }) {
             {status === '已儲存' && <Check />}
             {status}
           </small>
+          {syncStatus && syncStatus.provider !== 'none' && (
+            <button
+              className={
+                'syncPill ' +
+                (syncStatus.state === 'error' || syncStatus.state === 'conflict' ? 'warn' : '')
+              }
+              title="查看同步狀態與衝突"
+              onClick={() => {
+                open('設定')
+                setSettingsTab('sync')
+              }}
+            >
+              {syncStatus.state === 'error' || syncStatus.state === 'conflict' ? (
+                <AlertTriangle />
+              ) : syncStatus.state === 'paused' ? (
+                <CloudOff />
+              ) : (
+                <Cloud />
+              )}
+              <span>
+                {syncStatus.state === 'syncing'
+                  ? '同步中'
+                  : syncStatus.state === 'paused'
+                    ? '已暫停'
+                    : syncStatus.state === 'conflict'
+                      ? `${syncStatus.conflictCount} 衝突`
+                      : syncStatus.state === 'error'
+                        ? '同步失敗'
+                        : '已同步'}
+              </span>
+            </button>
+          )}
           <button
             className={privacyMode ? 'active' : ''}
             aria-label="隱私模式"
@@ -885,6 +973,15 @@ function App({ initial }: { initial: Library }) {
                 items={items}
                 hide={p.hideDone}
                 privacyMode={privacyMode}
+                missingAssets={syncStatus?.missingAssets || []}
+                onDownloadAsset={async (hash) => {
+                  try {
+                    await home.syncDownloadAsset(hash)
+                    await refreshAdminData()
+                  } catch (e) {
+                    warn(e instanceof Error ? e.message : '無法下載附件，請確認連線狀態。')
+                  }
+                }}
                 go={go}
                 update={(id, blocks) => patch(id, { blocks })}
                 busy={busy}
@@ -944,6 +1041,21 @@ function App({ initial }: { initial: Library }) {
               <ArrowRightLeft />
               移動筆記
             </button>
+            {syncConfig && syncConfig.provider !== 'none' && (
+              <button
+                onClick={async () => {
+                  const pinned = syncConfig.pinnedOfflineIds || []
+                  const next = pinned.includes(n.id)
+                    ? pinned.filter((x) => x !== n.id)
+                    : [...pinned, n.id]
+                  const updated = await home.syncUpdateOptions({ pinnedOfflineIds: next })
+                  setSyncConfig(updated)
+                }}
+              >
+                <HardDriveDownload />
+                {syncConfig.pinnedOfflineIds?.includes(n.id) ? '取消離線常駐' : '設為離線常駐'}
+              </button>
+            )}
           </div>
           <div className="historyBox">
             <h4>
@@ -1126,6 +1238,28 @@ function App({ initial }: { initial: Library }) {
                     一般
                   </button>
                   <button
+                    className={settingsTab === 'sync' ? 'active' : ''}
+                    onClick={() => {
+                      setSettingsTab('sync')
+                      void refreshAdminData()
+                    }}
+                  >
+                    <Cloud />
+                    同步
+                    {syncConflicts.length > 0 && <span className="badge">{syncConflicts.length}</span>}
+                  </button>
+                  <button
+                    className={settingsTab === 'exchange' ? 'active' : ''}
+                    onClick={() => {
+                      setSettingsTab('exchange')
+                      void refreshAdminData()
+                    }}
+                  >
+                    <Download />
+                    匯入匯出
+                    {externalIssues.length > 0 && <span className="badge">{externalIssues.length}</span>}
+                  </button>
+                  <button
                     className={settingsTab === 'agents' ? 'active' : ''}
                     onClick={() => {
                       setSettingsTab('agents')
@@ -1241,6 +1375,27 @@ function App({ initial }: { initial: Library }) {
                       </button>
                     </div>
                   </>
+                )}
+
+                {settingsTab === 'sync' && (
+                  <SyncTab
+                    status={syncStatus}
+                    config={syncConfig}
+                    conflicts={syncConflicts}
+                    recoveryPoints={recoveryPoints}
+                    onLibraryChange={replaceLibrary}
+                    onRefresh={refreshAdminData}
+                    onWarn={warn}
+                  />
+                )}
+
+                {settingsTab === 'exchange' && (
+                  <ExchangeTab
+                    externalIssues={externalIssues}
+                    onLibraryChange={replaceLibrary}
+                    onRefresh={refreshAdminData}
+                    onWarn={warn}
+                  />
                 )}
 
                 {settingsTab === 'agents' && (

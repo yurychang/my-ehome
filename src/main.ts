@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, shell } from 'electron'
-import { readFileSync, copyFileSync } from 'node:fs'
-import { join, basename } from 'node:path'
+import { readFileSync, writeFileSync, copyFileSync } from 'node:fs'
+import { join, basename, extname } from 'node:path'
 import {
   checkCoreHealth,
   ensureCoreDaemon,
@@ -8,7 +8,18 @@ import {
   stopCoreDaemon,
   type CoreStateFile,
 } from './client'
-import type { Asset, CreateAgentInput, Library, ServiceInfo } from './model'
+import type {
+  Asset,
+  CreateAgentInput,
+  ExportFormat,
+  ImportConflictPolicy,
+  ImportPreview,
+  Library,
+  ServiceInfo,
+  SyncConfig,
+  SyncConflictResolution,
+  SyncInitialMode,
+} from './model'
 
 app.setName('My EHome')
 if (process.env.EHOME_TEST_DIR) app.setPath('userData', process.env.EHOME_TEST_DIR)
@@ -189,6 +200,96 @@ if (!app.requestSingleInstanceLock()) {
         })
         return getServiceInfo()
       })
+
+      // Phase 3 IPC: Sync, External Watch, Index Rebuild & Format Exchange
+      ipcMain.handle('sync-get-config', () => internalCall('GET', '/sync/config'))
+      ipcMain.handle('sync-status', () => internalCall('GET', '/sync/status'))
+      ipcMain.handle('sync-preview', (_, cfg: SyncConfig) => internalCall('POST', '/sync/preview', cfg))
+      ipcMain.handle('sync-connect', (_, cfg: SyncConfig, mode: SyncInitialMode) =>
+        internalCall('POST', '/sync/connect', { config: cfg, mode }),
+      )
+      ipcMain.handle('sync-disconnect', () => internalCall('POST', '/sync/disconnect'))
+      ipcMain.handle('sync-run', () => internalCall('POST', '/sync/run'))
+      ipcMain.handle('sync-pause', () => internalCall('POST', '/sync/pause'))
+      ipcMain.handle('sync-resume', () => internalCall('POST', '/sync/resume'))
+      ipcMain.handle('sync-update-options', (_, patch: Record<string, unknown>) =>
+        internalCall('PATCH', '/sync/options', patch),
+      )
+      ipcMain.handle('sync-conflicts', () => internalCall('GET', '/sync/conflicts'))
+      ipcMain.handle('sync-resolve-conflict', (_, id: string, resolution: SyncConflictResolution) =>
+        internalCall('POST', `/sync/conflicts/${encodeURIComponent(id)}/resolve`, resolution),
+      )
+      ipcMain.handle('sync-recovery-points', () => internalCall('GET', '/sync/recovery-points'))
+      ipcMain.handle('sync-restore-recovery-point', (_, id: string) =>
+        internalCall('POST', `/sync/recovery-points/${encodeURIComponent(id)}/restore`),
+      )
+      ipcMain.handle('sync-download-asset', (_, hash: string) =>
+        internalCall('POST', `/sync/assets/${encodeURIComponent(hash)}/download`),
+      )
+      ipcMain.handle('sync-pick-folder', async () => {
+        const res = await dialog.showOpenDialog(win, {
+          title: '選擇同步資料夾',
+          properties: ['openDirectory', 'createDirectory'],
+        })
+        return res.canceled || !res.filePaths.length ? null : res.filePaths[0]
+      })
+      ipcMain.handle('asset-local-status', (_, hashes: string[]) =>
+        internalCall('POST', '/assets/local-status', { hashes }),
+      )
+      ipcMain.handle('external-issues', () => internalCall('GET', '/external/issues'))
+      ipcMain.handle('external-dismiss-issue', (_, id: string) =>
+        internalCall('POST', `/external/issues/${encodeURIComponent(id)}/dismiss`),
+      )
+      ipcMain.handle('rebuild-index', () => internalCall('POST', '/system/rebuild-index'))
+      ipcMain.handle('export-file', async (_, format: ExportFormat) => {
+        const exp = await internalCall<{
+          filename: string
+          dataBase64: string
+        }>('POST', '/exchange/export', { format })
+        const filters =
+          format === 'markdown'
+            ? [{ name: 'Markdown', extensions: ['md'] }]
+            : format === 'json'
+              ? [{ name: 'JSON', extensions: ['json'] }]
+              : [{ name: 'ZIP', extensions: ['zip'] }]
+        const res = await dialog.showSaveDialog(win, {
+          defaultPath: exp.filename,
+          filters,
+        })
+        if (res.canceled || !res.filePath) return { canceled: true }
+        writeFileSync(res.filePath, Buffer.from(exp.dataBase64, 'base64'))
+        return { canceled: false, filePath: res.filePath }
+      })
+      ipcMain.handle('import-pick-preview', async () => {
+        const res = await dialog.showOpenDialog(win, {
+          title: '選擇要匯入的檔案（Markdown / JSON / ZIP）',
+          properties: ['openFile'],
+          filters: [{ name: '支援的筆記檔案', extensions: ['md', 'markdown', 'json', 'zip'] }],
+        })
+        if (res.canceled || !res.filePaths.length) return { canceled: true }
+        const filePath = res.filePaths[0]
+        const ext = extname(filePath).toLowerCase()
+        const format: ExportFormat = ext === '.zip' ? 'zip' : ext === '.json' ? 'json' : 'markdown'
+        const dataBase64 = readFileSync(filePath).toString('base64')
+        const preview = await internalCall<ImportPreview>('POST', '/exchange/import/preview', {
+          format,
+          dataBase64,
+          filename: basename(filePath),
+        })
+        return { canceled: false, filePath, format, preview }
+      })
+      ipcMain.handle(
+        'import-execute',
+        (_, filePath: string, format: ExportFormat, policy: ImportConflictPolicy) => {
+          const dataBase64 = readFileSync(filePath).toString('base64')
+          return internalCall('POST', '/exchange/import/apply', {
+            format,
+            dataBase64,
+            policy,
+            filename: basename(filePath),
+          })
+        },
+      )
 
       win.on('close', (e) => {
         if (!closeAllowed && loaded && !win.webContents.isCrashed()) {

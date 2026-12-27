@@ -300,6 +300,8 @@ type Props = {
   items: Entry[]
   hide: boolean
   privacyMode: boolean
+  missingAssets?: string[]
+  onDownloadAsset?: (hash: string) => Promise<void>
   update: (id: string, blocks: Block[]) => void
   go: (id: string) => void
   busy: (job: Promise<void>) => void
@@ -307,7 +309,17 @@ type Props = {
 
 type Menu = { x: number; y: number; id: string; action: 'insert' | 'edit' | 'link' }
 
-export function Editor({ note, items, hide, privacyMode, update, go, busy }: Props) {
+export function Editor({
+  note,
+  items,
+  hide,
+  privacyMode,
+  missingAssets = [],
+  onDownloadAsset,
+  update,
+  go,
+  busy,
+}: Props) {
   const bs = note.blocks
   const current = useRef(bs)
   current.current = bs
@@ -682,17 +694,31 @@ export function Editor({ note, items, hide, privacyMode, update, go, busy }: Pro
                         私密{b.type === 'image' ? '圖片' : '附件'}
                       </span>
                     )}
-                    {b.type === 'image' && (
-                      <img
-                        draggable={false}
-                        src={'ehome-asset://' + b.asset.hash + '/original'}
-                        alt={b.asset.name}
-                      />
+                    {missingAssets.includes(b.asset.hash) ? (
+                      <div className="privateMask" aria-label="附件待下載">
+                        <FileDown />
+                        <span>{b.asset.name} — 待下載（離線缺少原檔）</span>
+                        {onDownloadAsset && (
+                          <button onClick={() => busy(onDownloadAsset(b.asset!.hash))}>
+                            立即下載
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        {b.type === 'image' && (
+                          <img
+                            draggable={false}
+                            src={'ehome-asset://' + b.asset.hash + '/original'}
+                            alt={b.asset.name}
+                          />
+                        )}
+                        <button title="另存原始檔" onClick={() => busy(window.home.download(b.asset!))}>
+                          <FileDown />
+                          {b.asset.name}
+                        </button>
+                      </>
                     )}
-                    <button title="另存原始檔" onClick={() => busy(window.home.download(b.asset!))}>
-                      <FileDown />
-                      {b.asset.name}
-                    </button>
                   </figure>
                 ) : (
                   <>

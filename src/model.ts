@@ -22,7 +22,9 @@ export type Run = {
   privateId?: string
   marks?: Mark[]
 }
-export type Asset = { hash: string; name: string; mime: string }
+export type Asset = { hash: string; name: string; mime: string; size?: number }
+export type AssetMeta = { hash: string; name: string; mime: string; size: number }
+export type TombstoneRecord = { id: string; deletedAt: number; purgedAt: number; revision: string }
 export type Block = {
   id: string
   type: Kind
@@ -60,6 +62,7 @@ export type Entry = {
   updatedBy?: string
   properties?: Record<string, string>
   revision: string
+  parentRevisions?: string[]
   blocks: Block[]
 }
 export type Prefs = {
@@ -123,6 +126,7 @@ export type AgentSummary = Omit<AgentConfig, 'tokenHash'>
 export type RevisionRecord = {
   revision: string
   parentRevision: string | null
+  parentRevisions?: string[]
   noteId: string
   at: number
   actor: Actor
@@ -138,7 +142,7 @@ export type AuditEntry = {
   at: number
   actor: Actor
   action: string
-  resourceType: 'note' | 'folder' | 'block' | 'tag' | 'asset' | 'batch' | 'search' | 'system'
+  resourceType: 'note' | 'folder' | 'block' | 'tag' | 'asset' | 'batch' | 'search' | 'system' | 'sync' | 'exchange'
   resourceId: string
   outcome: AuditOutcome
   batchId?: string
@@ -152,6 +156,9 @@ export type NotificationKind =
   | 'unauthorized'
   | 'conflict'
   | 'write_error'
+  | 'sync_error'
+  | 'sync_conflict'
+  | 'external_corrupt'
 
 export type NotificationItem = {
   id: string
@@ -561,6 +568,163 @@ export type CreateAgentInput = {
   expiresAt?: number | null
 }
 
+export type SyncProviderKind = 'none' | 'folder' | 'github' | 'gdrive'
+export type SyncDownloadMode = 'full' | 'on_demand'
+export type SyncInitialMode = 'merge' | 'push_overwrite' | 'pull_overwrite'
+
+export type SyncFolderConfig = {
+  path: string
+}
+
+export type SyncGitHubConfig = {
+  owner: string
+  repo: string
+  branch: string
+  token: string
+  private: boolean
+  apiBaseUrl?: string
+}
+
+export type SyncGDriveConfig = {
+  folderId: string
+  folderName: string
+  accessToken: string
+  refreshToken?: string
+  apiBaseUrl?: string
+}
+
+export type SyncConfig = {
+  provider: SyncProviderKind
+  autoSync: boolean
+  paused: boolean
+  downloadMode: SyncDownloadMode
+  pinnedOfflineIds: string[]
+  plaintextAcknowledged: boolean
+  maxAssetBytes?: number
+  folder?: SyncFolderConfig
+  github?: SyncGitHubConfig
+  gdrive?: SyncGDriveConfig
+}
+
+export type SyncConfigSummary = {
+  provider: SyncProviderKind
+  autoSync: boolean
+  paused: boolean
+  downloadMode: SyncDownloadMode
+  pinnedOfflineIds: string[]
+  plaintextAcknowledged: boolean
+  folder?: { path: string }
+  github?: { owner: string; repo: string; branch: string; private: boolean; hasToken: boolean; apiBaseUrl?: string }
+  gdrive?: { folderId: string; folderName: string; hasToken: boolean; apiBaseUrl?: string }
+}
+
+export type SyncPreview = {
+  provider: SyncProviderKind
+  plaintextWarning: string
+  localOnly: Array<{ id: string; title: string; folder: boolean }>
+  remoteOnly: Array<{ id: string; title: string; folder: boolean }>
+  sameNameDifferentId: Array<{ localId: string; remoteId: string; title: string }>
+  bothModified: Array<{ id: string; title: string }>
+  toOverwriteLocal: number
+  toOverwriteRemote: number
+  toDeleteLocal: number
+  toDeleteRemote: number
+  assetsTotalBytes: number
+  pendingDownloadAssets: number
+  pendingDownloadBytes: number
+}
+
+export type SyncBlockDiff = {
+  blockId: string
+  kind: 'modified' | 'deleted_local' | 'deleted_remote' | 'added_both' | 'meta'
+  localText: string
+  remoteText: string
+}
+
+export type SyncConflict = {
+  id: string
+  noteId: string
+  detectedAt: number
+  reason: string
+  localSource: string
+  remoteSource: string
+  base: Entry | null
+  local: Entry | null
+  remote: Entry | null
+  blockDiffs: SyncBlockDiff[]
+}
+
+export type SyncConflictResolution = {
+  action: 'keep_local' | 'keep_remote' | 'keep_both' | 'custom'
+  customEntry?: Entry
+}
+
+export type RecoveryPoint = {
+  id: string
+  createdAt: number
+  reason: string
+  provider: SyncProviderKind
+  noteCount: number
+}
+
+export type SyncFailedItem = {
+  kind: 'note' | 'asset' | 'manifest'
+  id: string
+  name?: string
+  reason: string
+}
+
+export type SyncStatus = {
+  provider: SyncProviderKind
+  state: 'disabled' | 'idle' | 'syncing' | 'paused' | 'conflict' | 'error'
+  autoSync: boolean
+  paused: boolean
+  downloadMode: SyncDownloadMode
+  lastSyncedAt: number | null
+  pendingChanges: number
+  conflictCount: number
+  missingAssets: string[]
+  failedItems: SyncFailedItem[]
+  lastError: string | null
+  plaintextAcknowledged: boolean
+  libraryVersion?: number
+}
+
+export type ExternalIssue = {
+  id: string
+  noteId: string
+  filePath: string
+  at: number
+  reason: string
+  quarantinePath?: string
+  resolved: boolean
+}
+
+export type ExportFormat = 'markdown' | 'json' | 'zip'
+export type ImportConflictPolicy = 'keep_both' | 'skip' | 'overwrite'
+
+export type ImportPreview = {
+  format: ExportFormat
+  newNotes: number
+  newFolders: number
+  assetCount: number
+  idConflicts: Array<{ id: string; incomingTitle: string; existingTitle: string }>
+  nameConflicts: Array<{ incomingId: string; existingId: string; title: string }>
+  missingRefs: Array<{ noteTitle: string; kind: 'asset' | 'link'; target: string }>
+  warnings: string[]
+}
+
+export type ImportResult = {
+  importedNotes: number
+  importedFolders: number
+  importedAssets: number
+  skipped: number
+  overwritten: number
+  renamedIds: Record<string, string>
+  recoveryPointId?: string
+  warnings: string[]
+}
+
 export type Bridge = {
   load: () => Promise<Library>
   save: (lib: Library) => Promise<void>
@@ -591,6 +755,48 @@ export type Bridge = {
   serviceInfo: () => Promise<ServiceInfo>
   serviceStop: () => Promise<ServiceInfo>
   serviceStart: () => Promise<ServiceInfo>
+  // Phase 3 IPC: Sync, External Watch, Rebuild Index, Exchange
+  syncGetConfig: () => Promise<SyncConfigSummary>
+  syncStatus: () => Promise<SyncStatus>
+  syncPreview: (config: SyncConfig) => Promise<SyncPreview>
+  syncConnect: (
+    config: SyncConfig,
+    mode: SyncInitialMode,
+  ) => Promise<{ status: SyncStatus; library: Library; recoveryPointId?: string }>
+  syncDisconnect: () => Promise<SyncStatus>
+  syncRun: () => Promise<{ status: SyncStatus; library: Library }>
+  syncPause: () => Promise<SyncStatus>
+  syncResume: () => Promise<{ status: SyncStatus; library: Library }>
+  syncUpdateOptions: (patch: {
+    autoSync?: boolean
+    downloadMode?: SyncDownloadMode
+    pinnedOfflineIds?: string[]
+  }) => Promise<SyncConfigSummary>
+  syncConflicts: () => Promise<SyncConflict[]>
+  syncResolveConflict: (
+    conflictId: string,
+    resolution: SyncConflictResolution,
+  ) => Promise<{ status: SyncStatus; library: Library }>
+  syncRecoveryPoints: () => Promise<RecoveryPoint[]>
+  syncRestoreRecoveryPoint: (id: string) => Promise<{ library: Library }>
+  syncDownloadAsset: (hash: string) => Promise<{ ok: boolean; hash: string }>
+  syncPickFolder: () => Promise<string | null>
+  assetLocalStatus: (hashes: string[]) => Promise<Record<string, boolean>>
+  externalIssues: () => Promise<ExternalIssue[]>
+  externalDismissIssue: (id: string) => Promise<void>
+  rebuildIndex: () => Promise<{ indexedNotes: number }>
+  exportFile: (format: ExportFormat) => Promise<{ canceled: boolean; filePath?: string }>
+  importPickAndPreview: () => Promise<{
+    canceled: boolean
+    filePath?: string
+    format?: ExportFormat
+    preview?: ImportPreview
+  }>
+  importExecute: (
+    filePath: string,
+    format: ExportFormat,
+    policy: ImportConflictPolicy,
+  ) => Promise<{ result: ImportResult; library: Library }>
 }
 
 declare global {

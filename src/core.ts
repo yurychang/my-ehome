@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { LibraryStore } from './library.ts'
 import {
   BULK_THRESHOLD,
@@ -33,13 +34,27 @@ import {
   type Block,
   type CreateAgentInput,
   type Entry,
+  type ExportFormat,
+  type ExternalIssue,
   type Hit,
+  type ImportConflictPolicy,
+  type ImportPreview,
+  type ImportResult,
   type Kind,
   type Library,
   type NotificationItem,
   type NotificationKind,
+  type RecoveryPoint,
   type RevisionRecord,
   type Run,
+  type SyncConfig,
+  type SyncConfigSummary,
+  type SyncConflict,
+  type SyncConflictResolution,
+  type SyncDownloadMode,
+  type SyncInitialMode,
+  type SyncPreview,
+  type SyncStatus,
 } from './model.ts'
 import {
   CoreError,
@@ -55,6 +70,21 @@ import {
   type NoteFormat,
   type ProjectedBlock,
 } from './privacy.ts'
+import {
+  applyImport,
+  buildExport,
+  parseImportPayload,
+  previewImport,
+  selectEntriesForExport,
+  type ExportOutput,
+} from './exchange.ts'
+import {
+  EXTERNAL_ACTOR,
+  ExternalNoteWatcher,
+  scanExternalNoteFiles,
+} from './external-watch.ts'
+import { SyncEngine } from './sync.ts'
+import { SyncProviderError } from './sync-provider.ts'
 
 export { CoreError }
 
@@ -92,23 +122,57 @@ type InputBlock = {
 
 export class CoreService {
   store: LibraryStore
+  syncEngine: SyncEngine
   private lib: Library
   private agents: AgentConfig[]
   private batches: BatchRecord[]
   private notifications: NotificationItem[]
   private idempotency: Record<string, { requestHash: string; status: number; body: unknown; at: number }>
+  private externalIssues: ExternalIssue[]
+  private externalWatcher: ExternalNoteWatcher
+  private autoSyncTimer: NodeJS.Timeout | null = null
+  private libraryVersion = 1
 
-  constructor(dir: string) {
+  constructor(dir: string, opts?: { watchExternal?: boolean }) {
     this.store = new LibraryStore(dir)
     this.lib = this.store.load()
     this.agents = this.store.loadAgents()
     this.batches = this.store.loadBatches()
     this.notifications = this.store.loadNotifications()
     this.idempotency = this.store.loadIdempotency()
+    this.externalIssues = this.store.loadExternalIssues()
+    this.syncEngine = new SyncEngine(this.store)
+    this.externalWatcher = new ExternalNoteWatcher(join(dir, 'notes'), () => {
+      try {
+        this.userCheckExternalChanges()
+      } catch {}
+    })
+    if (opts?.watchExternal !== false) {
+      this.externalWatcher.start()
+    }
   }
 
   close() {
+    if (this.autoSyncTimer) {
+      clearTimeout(this.autoSyncTimer)
+      this.autoSyncTimer = null
+    }
+    this.externalWatcher.close()
     this.store.close()
+  }
+
+  private bumpVersion() {
+    this.libraryVersion++
+  }
+
+  private scheduleAutoSync() {
+    const cfg = this.syncEngine.getConfig()
+    if (cfg.provider === 'none' || !cfg.autoSync || cfg.paused) return
+    if (this.autoSyncTimer) clearTimeout(this.autoSyncTimer)
+    this.autoSyncTimer = setTimeout(() => {
+      this.autoSyncTimer = null
+      void this.userSyncRun().catch(() => {})
+    }, 800)
   }
 
   // =========================================================================
@@ -122,6 +186,8 @@ export class CoreService {
   userSave(next: Library): void {
     this.store.save(next, { actor: USER_ACTOR, summary: '桌面編輯' })
     this.lib = structuredClone(next)
+    this.bumpVersion()
+    this.scheduleAutoSync()
   }
 
   userSearch(query: string): Hit[] {
@@ -318,7 +384,263 @@ export class CoreService {
 
   userUndoBatch(batchId: string): { batch: BatchRecord; library: Library } {
     const batch = this.undoBatchInternal(USER_ACTOR, batchId, null)
+    this.bumpVersion()
     return { batch, library: this.userLoad() }
+  }
+
+  // =========================================================================
+  // Phase 3: Sync, External JSON Watcher, Index Rebuild, Export & Import
+  // =========================================================================
+
+  private mapSyncError(err: unknown): never {
+    if (err instanceof CoreError) throw err
+    if (err instanceof SyncProviderError) {
+      const status =
+        err.code === 'AUTH_FAILED'
+          ? 401
+          : err.code === 'INVALID_CONFIG' || err.code === 'PLAINTEXT_ACK_REQUIRED' || err.code === 'INVALID_RESOLUTION'
+            ? 422
+            : err.code === 'CONFLICT_NOT_FOUND' || err.code === 'ASSET_NOT_FOUND'
+              ? 404
+              : err.code === 'RECOVERY_POINT_FAILED'
+                ? 500
+                : 503
+      throw new CoreError(status, err.code, err.message, err.retryable)
+    }
+    throw new CoreError(500, 'SYNC_ERROR', err instanceof Error ? err.message : String(err), true)
+  }
+
+  userSyncGetConfig(): SyncConfigSummary {
+    return this.syncEngine.getConfigSummary()
+  }
+
+  userSyncStatus(): SyncStatus {
+    return this.syncEngine.getStatus(this.lib.items, this.libraryVersion)
+  }
+
+  async userSyncPreview(cfg: SyncConfig): Promise<SyncPreview> {
+    try {
+      return await this.syncEngine.previewConnection(cfg, this.lib)
+    } catch (err) {
+      this.mapSyncError(err)
+    }
+  }
+
+  async userSyncConnect(
+    cfg: SyncConfig,
+    mode: SyncInitialMode,
+  ): Promise<{ status: SyncStatus; library: Library; recoveryPointId?: string }> {
+    try {
+      const prevConflicts = this.syncEngine.getConflicts().length
+      const res = await this.syncEngine.connect(cfg, mode, this.lib, (next, summary) => {
+        this.store.save(next, { actor: USER_ACTOR, summary })
+        this.lib = structuredClone(next)
+        this.bumpVersion()
+      })
+      const curConflicts = this.syncEngine.getConflicts().length
+      if (curConflicts > prevConflicts) {
+        this.notify('sync_conflict', '偵測到同步衝突', `有 ${curConflicts} 篇筆記需要手動選擇合併版本。`)
+      }
+      this.audit(USER_ACTOR, 'sync.connect', 'sync', cfg.provider, 'ok', undefined, `啟用同步 (${cfg.provider}, ${mode})`)
+      return {
+        status: this.userSyncStatus(),
+        library: this.userLoad(),
+        ...(res.recoveryPointId ? { recoveryPointId: res.recoveryPointId } : {}),
+      }
+    } catch (err) {
+      this.notify('sync_error', '同步連接失敗', err instanceof Error ? err.message : String(err))
+      this.mapSyncError(err)
+    }
+  }
+
+  userSyncDisconnect(): SyncStatus {
+    this.syncEngine.disconnect()
+    this.audit(USER_ACTOR, 'sync.disconnect', 'sync', 'none', 'ok', undefined, '已關閉同步')
+    return this.userSyncStatus()
+  }
+
+  async userSyncRun(): Promise<{ status: SyncStatus; library: Library }> {
+    try {
+      const prevConflicts = this.syncEngine.getConflicts().length
+      await this.syncEngine.runSync(this.lib, (next, summary) => {
+        this.store.save(next, { actor: USER_ACTOR, summary })
+        this.lib = structuredClone(next)
+        this.bumpVersion()
+      })
+      const status = this.userSyncStatus()
+      if (status.conflictCount > prevConflicts) {
+        this.notify('sync_conflict', '偵測到同步衝突', `共有 ${status.conflictCount} 篇筆記待解決衝突。`)
+      }
+      if (status.failedItems.length > 0) {
+        this.notify('sync_error', '部分項目同步失敗', status.lastError || '部分附件或筆記未能同步，請重試。')
+      }
+      return { status, library: this.userLoad() }
+    } catch (err) {
+      this.notify('sync_error', '同步失敗', err instanceof Error ? err.message : String(err))
+      this.mapSyncError(err)
+    }
+  }
+
+  userSyncPause(): SyncStatus {
+    this.syncEngine.pause()
+    return this.userSyncStatus()
+  }
+
+  async userSyncResume(): Promise<{ status: SyncStatus; library: Library }> {
+    this.syncEngine.resume()
+    return this.userSyncRun()
+  }
+
+  userSyncUpdateOptions(patch: {
+    autoSync?: boolean
+    downloadMode?: SyncDownloadMode
+    pinnedOfflineIds?: string[]
+  }): SyncConfigSummary {
+    return this.syncEngine.updateOptions(patch)
+  }
+
+  userSyncConflicts(): SyncConflict[] {
+    return this.syncEngine.getConflicts()
+  }
+
+  userSyncResolveConflict(
+    conflictId: string,
+    resolution: SyncConflictResolution,
+  ): { status: SyncStatus; library: Library } {
+    try {
+      this.syncEngine.resolveConflict(conflictId, resolution, this.lib, (next, summary) => {
+        this.store.save(next, { actor: USER_ACTOR, summary })
+        this.lib = structuredClone(next)
+        this.bumpVersion()
+      })
+      this.audit(USER_ACTOR, 'sync.resolve_conflict', 'sync', conflictId, 'ok', undefined, `已解決同步衝突 (${resolution.action})`)
+      this.scheduleAutoSync()
+      return { status: this.userSyncStatus(), library: this.userLoad() }
+    } catch (err) {
+      this.mapSyncError(err)
+    }
+  }
+
+  userSyncRecoveryPoints(): RecoveryPoint[] {
+    return this.store.listRecoveryPoints()
+  }
+
+  userSyncRestoreRecoveryPoint(id: string): { library: Library } {
+    try {
+      const snap = this.store.loadRecoverySnapshot(id)
+      this.store.tombstones = { ...snap.tombstones }
+      this.store.assetsMeta = { ...this.store.assetsMeta, ...snap.assetsMeta }
+      const nextLib: Library = {
+        items: structuredClone(snap.library.items),
+        prefs: {
+          ...this.lib.prefs,
+          retention: snap.library.prefs.retention,
+          current: snap.library.items.some((x) => x.id === this.lib.prefs.current && !x.deletedAt)
+            ? this.lib.prefs.current
+            : snap.library.items.find((x) => !x.folder && !x.deletedAt)?.id || '',
+        },
+      }
+      this.store.save(nextLib, { actor: USER_ACTOR, summary: `從復原點 ${id} 還原` })
+      this.lib = structuredClone(nextLib)
+      this.bumpVersion()
+      this.audit(USER_ACTOR, 'sync.restore_recovery', 'sync', id, 'ok', undefined, `從復原點 ${id} 還原`)
+      return { library: this.userLoad() }
+    } catch (err) {
+      throw new CoreError(404, 'RECOVERY_POINT_ERROR', err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  async userSyncDownloadAsset(hash: string): Promise<{ ok: boolean; hash: string }> {
+    try {
+      return await this.syncEngine.downloadAsset(hash)
+    } catch (err) {
+      this.mapSyncError(err)
+    }
+  }
+
+  userAssetLocalStatus(hashes: string[]): Record<string, boolean> {
+    const out: Record<string, boolean> = {}
+    for (const h of hashes) {
+      out[h] = this.store.hasAssetFile(h)
+    }
+    return out
+  }
+
+  /**
+   * Scans `notes/*.json` for external edits (A16).
+   * Valid JSON updates memory, SQLite index, and history; invalid/corrupt JSON keeps last valid version.
+   */
+  userCheckExternalChanges(): { updatedCount: number; newIssues: ExternalIssue[]; library: Library } {
+    const res = scanExternalNoteFiles(this.store, this.lib, this.externalIssues)
+    if (res.newIssues.length > 0) {
+      this.externalIssues = [...res.newIssues, ...this.externalIssues].slice(0, 100)
+      this.store.saveExternalIssues(this.externalIssues)
+      for (const issue of res.newIssues) {
+        this.notify('external_corrupt', '外部 JSON 檔案格式異常', issue.reason)
+      }
+    }
+    if (res.updatedEntries.length > 0) {
+      const nextLib: Library = { ...this.lib, items: res.nextItems }
+      this.store.save(nextLib, { actor: EXTERNAL_ACTOR, summary: '外部 JSON 檔案自動更新' })
+      this.lib = structuredClone(nextLib)
+      this.bumpVersion()
+      this.scheduleAutoSync()
+    }
+    return { updatedCount: res.updatedEntries.length, newIssues: res.newIssues, library: this.userLoad() }
+  }
+
+  userListExternalIssues(): ExternalIssue[] {
+    return this.externalIssues.filter((x) => !x.resolved)
+  }
+
+  userDismissExternalIssue(id: string): void {
+    this.externalIssues = this.externalIssues.map((x) => (x.id === id ? { ...x, resolved: true } : x))
+    this.store.saveExternalIssues(this.externalIssues)
+  }
+
+  userRebuildIndex(): { indexedNotes: number } {
+    const indexedNotes = this.store.rebuildIndex(this.lib.items)
+    this.audit(USER_ACTOR, 'system.rebuild_index', 'system', 'index.sqlite', 'ok', undefined, `重建 SQLite 索引 (${indexedNotes} 篇)`)
+    return { indexedNotes }
+  }
+
+  userExport(format: ExportFormat, noteIds?: string[]): ExportOutput {
+    const entries = selectEntriesForExport(this.lib.items, {
+      secret: this.store.secret,
+      agent: null,
+      noteIds,
+    })
+    return buildExport(this.store, entries, format)
+  }
+
+  userPreviewImport(format: ExportFormat, rawData: Buffer | string, filenameHint?: string): ImportPreview {
+    const parsed = parseImportPayload(format, rawData, filenameHint)
+    return previewImport(this.store, this.lib.items, parsed)
+  }
+
+  userApplyImport(
+    format: ExportFormat,
+    rawData: Buffer | string,
+    policy: ImportConflictPolicy = 'keep_both',
+    filenameHint?: string,
+  ): { result: ImportResult; library: Library } {
+    const parsed = parseImportPayload(format, rawData, filenameHint)
+    let recoveryPointId: string | undefined
+    if (policy === 'overwrite') {
+      const rp = this.store.createRecoveryPoint(this.lib, `匯入覆蓋前復原點 (${format})`, this.syncEngine.getConfig().provider)
+      recoveryPointId = rp.id
+    }
+    const { nextItems, result } = applyImport(this.store, this.lib.items, parsed, policy, USER_ACTOR)
+    const nextLib: Library = { ...this.lib, items: nextItems }
+    this.store.save(nextLib, { actor: USER_ACTOR, summary: `匯入 ${format.toUpperCase()} (${result.importedNotes} 篇)` })
+    this.lib = structuredClone(nextLib)
+    this.bumpVersion()
+    this.scheduleAutoSync()
+    this.audit(USER_ACTOR, 'exchange.import', 'exchange', format, 'ok', undefined, `匯入 ${result.importedNotes} 篇筆記、${result.importedAssets} 個附件`)
+    return {
+      result: { ...result, ...(recoveryPointId ? { recoveryPointId } : {}) },
+      library: this.userLoad(),
+    }
   }
 
   // =========================================================================
@@ -465,6 +787,9 @@ export class CoreService {
   }
 
   private assertCanEditNote(agent: AgentConfig, note: Entry, action: string) {
+    if (this.syncEngine.getConflicts().some((c) => c.noteId === note.id)) {
+      this.deny(agent, action, 'note', note.id, 409, 'SYNC_CONFLICT', '筆記目前有未解決的同步衝突，請先於桌面端解決衝突')
+    }
     if (note.locked) {
       this.deny(agent, action, 'note', note.id, 403, 'NOTE_LOCKED', '筆記已鎖定，Agent 無法修改或解鎖')
     }
@@ -487,8 +812,8 @@ export class CoreService {
   agentCapabilities(agent: AgentConfig) {
     const p = agent.permissions
     const actions: string[] = []
-    if (p.read) actions.push('capabilities', 'search', 'read_note', 'read_block', 'list_folders', 'list_tags', 'read_asset')
-    if (p.createNote) actions.push('create_note', 'upload_asset')
+    if (p.read) actions.push('capabilities', 'search', 'read_note', 'read_block', 'list_folders', 'list_tags', 'read_asset', 'export')
+    if (p.createNote) actions.push('create_note', 'upload_asset', 'import')
     if (p.editOwn || p.editAny) actions.push('edit_block', 'update_note', 'apply_operations', 'batch')
     if (p.manageTags) actions.push('manage_tags')
     if (p.manageFolders) actions.push('manage_folders')
@@ -502,9 +827,10 @@ export class CoreService {
     if (p.deletePrivate) actions.push('delete_private')
 
     return {
-      version: '0.2.0',
+      version: '0.3.0',
       apiVersion: 'v1',
       formats: ['json', 'markdown', 'text', 'outline'],
+      exchangeFormats: ['markdown', 'json', 'zip'],
       bulkConfirmationThreshold: BULK_THRESHOLD,
       actions,
       agent: {
@@ -2003,6 +2329,111 @@ export class CoreService {
   }
 
   // =========================================================================
+  // Phase 3: Agent Exchange (Export / Import with strict privacy projection)
+  // =========================================================================
+
+  agentExport(
+    agent: AgentConfig,
+    opts: { format: ExportFormat; noteIds?: string[]; includeTrash?: boolean },
+  ): ExportOutput {
+    if (!agent.permissions.read) {
+      this.deny(agent, 'export', 'exchange', opts.format, 403, 'FORBIDDEN', '無權匯出筆記')
+    }
+    if (!['markdown', 'json', 'zip'].includes(opts.format)) {
+      throw new CoreError(422, 'INVALID_FORMAT', '不支援的匯出格式，請使用 markdown、json 或 zip')
+    }
+    const includeTrash = Boolean(opts.includeTrash && agent.permissions.readTrash)
+    const entries = selectEntriesForExport(this.lib.items, {
+      secret: this.store.secret,
+      agent,
+      noteIds: opts.noteIds,
+      includeTrash,
+    })
+    const out = buildExport(this.store, entries, opts.format)
+    this.audit(
+      actorOf(agent),
+      'exchange.export',
+      'exchange',
+      opts.format,
+      'ok',
+      undefined,
+      `匯出 ${opts.format} (${out.noteCount} 篇筆記、${out.assetCount} 個附件)`,
+    )
+    return out
+  }
+
+  agentImport(
+    agent: AgentConfig,
+    opts: {
+      format: ExportFormat
+      data: Buffer | string
+      policy?: ImportConflictPolicy
+      targetFolderId?: string
+      dryRun?: boolean
+      filename?: string
+    },
+  ): { dryRun: true; preview: ImportPreview } | { dryRun: false; preview: ImportPreview; result: ImportResult } {
+    if (!agent.permissions.createNote) {
+      this.deny(agent, 'import', 'exchange', opts.format, 403, 'FORBIDDEN', '無權匯入筆記')
+    }
+    if (!['markdown', 'json', 'zip'].includes(opts.format)) {
+      throw new CoreError(422, 'INVALID_FORMAT', '不支援的匯入格式，請使用 markdown、json 或 zip')
+    }
+    const policy: ImportConflictPolicy = opts.policy || 'keep_both'
+    if (policy === 'overwrite' && !agent.permissions.editAny) {
+      this.deny(agent, 'import', 'exchange', opts.format, 403, 'FORBIDDEN', '覆蓋既有筆記需要 editAny 權限')
+    }
+    if (opts.targetFolderId) {
+      const folder = this.requireVisibleNote(agent, opts.targetFolderId, 'import', { allowFolder: true })
+      if (!folder.folder) throw new CoreError(422, 'INVALID_ARGUMENT', 'targetFolderId 必須為資料夾')
+    } else if (agent.allowedFolders.length > 0) {
+      // Auto-scope into first allowed folder when restricted
+      opts = { ...opts, targetFolderId: agent.allowedFolders[0] }
+    }
+
+    const parsed = parseImportPayload(opts.format, opts.data, opts.filename)
+    // Preview only checks conflicts against notes visible to this Agent so hidden IDs are never leaked!
+    const visibleItems = this.lib.items.filter((x) => canAgentSeeEntry(agent, this.lib.items, x))
+    const preview = previewImport(this.store, visibleItems, parsed)
+
+    if (opts.dryRun) {
+      return { dryRun: true, preview }
+    }
+
+    // Prevent overwriting notes invisible or locked to this Agent
+    if (policy === 'overwrite') {
+      for (const inc of parsed.items) {
+        const existing = this.lib.items.find((x) => x.id === inc.id)
+        if (existing) {
+          if (!canAgentSeeEntry(agent, this.lib.items, existing) || existing.locked) {
+            throw new CoreError(403, 'FORBIDDEN', '匯入包含不可覆蓋或已鎖定的筆記，已拒絕覆蓋')
+          }
+        }
+      }
+    }
+
+    const { nextItems, result } = applyImport(this.store, this.lib.items, parsed, policy, actorOf(agent), {
+      targetFolderId: opts.targetFolderId,
+      allowPrivate: agent.permissions.createPrivate,
+    })
+    const nextLib: Library = { ...this.lib, items: nextItems }
+    this.store.save(nextLib, { actor: actorOf(agent), summary: `Agent 匯入 ${opts.format}` })
+    this.lib = structuredClone(nextLib)
+    this.bumpVersion()
+    this.scheduleAutoSync()
+    this.audit(
+      actorOf(agent),
+      'exchange.import',
+      'exchange',
+      opts.format,
+      'ok',
+      undefined,
+      `匯入 ${result.importedNotes} 篇筆記、${result.importedAssets} 個附件`,
+    )
+    return { dryRun: false, preview, result }
+  }
+
+  // =========================================================================
   // OpenAPI 3.1 Specification
   // =========================================================================
 
@@ -2011,7 +2442,7 @@ export class CoreService {
       openapi: '3.1.0',
       info: {
         title: 'My EHome Local Core API',
-        version: '0.2.0',
+        version: '0.3.0',
         description:
           'Local-first, agent-friendly 個人多媒體筆記應用程式本機 REST API。所有端點僅監聽回環位址 (127.0.0.1)，並透過獨立 Bearer Token 執行細粒度隱私與權限投影。',
       },
@@ -2064,6 +2495,8 @@ export class CoreService {
         '/batches': { post: { summary: '提交批次操作（dry_run、atomic、best_effort）' } },
         '/batches/{id}': { get: { summary: '查詢本人發起的操作群組狀態' } },
         '/batches/{id}/undo': { post: { summary: '復原操作群組並保留後續未衝突修改' } },
+        '/exports': { post: { summary: '依 Agent 授權投影匯出 Markdown、JSON 或 ZIP（不含未授權私密原文與私密附件）' } },
+        '/imports': { post: { summary: '預覽或匯入 Markdown、JSON 或 ZIP（支援 dry_run、keep_both、skip、overwrite）' } },
       },
     }
   }

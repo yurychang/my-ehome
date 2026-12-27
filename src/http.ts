@@ -1,7 +1,17 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
 import { CoreError, CoreService } from './core.ts'
-import type { BatchMode, BatchOperation, CreateAgentInput, Library } from './model.ts'
+import type {
+  BatchMode,
+  BatchOperation,
+  CreateAgentInput,
+  ExportFormat,
+  ImportConflictPolicy,
+  Library,
+  SyncConfig,
+  SyncConflictResolution,
+  SyncInitialMode,
+} from './model.ts'
 import type { NoteFormat } from './privacy.ts'
 
 export type CoreHttpOptions = {
@@ -128,7 +138,7 @@ export async function startCoreHttpServer(
       const baseUrl = `http://${host}:${actualPort}`
 
       if (method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.2.0' })
+        return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.3.0' })
       }
 
       if (method === 'GET' && path === '/api/v1/openapi.json') {
@@ -204,6 +214,117 @@ export async function startCoreHttpServer(
         m = sub.match(/^\/batches\/([^/]+)\/undo$/)
         if (method === 'POST' && m) {
           return sendJson(res, 200, core.userUndoBatch(decodeURIComponent(m[1])))
+        }
+        // Phase 3 Internal Sync, External Watch, Index Rebuild & Exchange
+        if (method === 'GET' && sub === '/sync/config') {
+          return sendJson(res, 200, core.userSyncGetConfig())
+        }
+        if (method === 'GET' && sub === '/sync/status') {
+          return sendJson(res, 200, core.userSyncStatus())
+        }
+        if (method === 'POST' && sub === '/sync/preview') {
+          const body = (await readJsonBody(req)) as unknown as SyncConfig
+          return sendJson(res, 200, await core.userSyncPreview(body))
+        }
+        if (method === 'POST' && sub === '/sync/connect') {
+          const body = await readJsonBody(req)
+          return sendJson(
+            res,
+            200,
+            await core.userSyncConnect(
+              body.config as SyncConfig,
+              (body.mode || 'merge') as SyncInitialMode,
+            ),
+          )
+        }
+        if (method === 'POST' && sub === '/sync/disconnect') {
+          return sendJson(res, 200, core.userSyncDisconnect())
+        }
+        if (method === 'POST' && sub === '/sync/run') {
+          return sendJson(res, 200, await core.userSyncRun())
+        }
+        if (method === 'POST' && sub === '/sync/pause') {
+          return sendJson(res, 200, core.userSyncPause())
+        }
+        if (method === 'POST' && sub === '/sync/resume') {
+          return sendJson(res, 200, await core.userSyncResume())
+        }
+        if (method === 'PATCH' && sub === '/sync/options') {
+          const body = await readJsonBody(req)
+          return sendJson(res, 200, core.userSyncUpdateOptions(body as never))
+        }
+        if (method === 'GET' && sub === '/sync/conflicts') {
+          return sendJson(res, 200, core.userSyncConflicts())
+        }
+        m = sub.match(/^\/sync\/conflicts\/([^/]+)\/resolve$/)
+        if (method === 'POST' && m) {
+          const body = (await readJsonBody(req)) as unknown as SyncConflictResolution
+          return sendJson(res, 200, core.userSyncResolveConflict(decodeURIComponent(m[1]), body))
+        }
+        if (method === 'GET' && sub === '/sync/recovery-points') {
+          return sendJson(res, 200, core.userSyncRecoveryPoints())
+        }
+        m = sub.match(/^\/sync\/recovery-points\/([^/]+)\/restore$/)
+        if (method === 'POST' && m) {
+          return sendJson(res, 200, core.userSyncRestoreRecoveryPoint(decodeURIComponent(m[1])))
+        }
+        m = sub.match(/^\/sync\/assets\/([^/]+)\/download$/)
+        if (method === 'POST' && m) {
+          return sendJson(res, 200, await core.userSyncDownloadAsset(decodeURIComponent(m[1])))
+        }
+        if (method === 'POST' && sub === '/assets/local-status') {
+          const body = await readJsonBody(req)
+          const hashes = Array.isArray(body.hashes) ? body.hashes.map(String) : []
+          return sendJson(res, 200, core.userAssetLocalStatus(hashes))
+        }
+        if (method === 'GET' && sub === '/external/issues') {
+          return sendJson(res, 200, core.userListExternalIssues())
+        }
+        if (method === 'POST' && sub === '/external/scan') {
+          return sendJson(res, 200, core.userCheckExternalChanges())
+        }
+        m = sub.match(/^\/external\/issues\/([^/]+)\/dismiss$/)
+        if (method === 'POST' && m) {
+          core.userDismissExternalIssue(decodeURIComponent(m[1]))
+          return sendJson(res, 200, { ok: true })
+        }
+        if (method === 'POST' && sub === '/system/rebuild-index') {
+          return sendJson(res, 200, core.userRebuildIndex())
+        }
+        if (method === 'POST' && sub === '/exchange/export') {
+          const body = await readJsonBody(req)
+          const fmt = (body.format || 'json') as ExportFormat
+          const noteIds = Array.isArray(body.noteIds) ? body.noteIds.map(String) : undefined
+          const out = core.userExport(fmt, noteIds)
+          return sendJson(res, 200, {
+            format: out.format,
+            filename: out.filename,
+            mime: out.mime,
+            noteCount: out.noteCount,
+            assetCount: out.assetCount,
+            dataBase64: out.data.toString('base64'),
+          })
+        }
+        if (method === 'POST' && sub === '/exchange/import/preview') {
+          const body = await readJsonBody(req)
+          const fmt = (body.format || 'json') as ExportFormat
+          const buf = Buffer.from(String(body.dataBase64 || ''), 'base64')
+          return sendJson(
+            res,
+            200,
+            core.userPreviewImport(fmt, buf, body.filename ? String(body.filename) : undefined),
+          )
+        }
+        if (method === 'POST' && sub === '/exchange/import/apply') {
+          const body = await readJsonBody(req)
+          const fmt = (body.format || 'json') as ExportFormat
+          const buf = Buffer.from(String(body.dataBase64 || ''), 'base64')
+          const policy = (body.policy || 'keep_both') as ImportConflictPolicy
+          return sendJson(
+            res,
+            200,
+            core.userApplyImport(fmt, buf, policy, body.filename ? String(body.filename) : undefined),
+          )
         }
         if (method === 'POST' && sub === '/shutdown') {
           sendJson(res, 200, { ok: true })
@@ -432,6 +553,56 @@ export async function startCoreHttpServer(
       m = sub.match(/^\/batches\/([^/]+)\/undo$/)
       if (m && method === 'POST') {
         return sendJson(res, 200, core.agentUndoBatch(agent, decodeURIComponent(m[1])))
+      }
+
+      // Phase 3: Agent Exports & Imports (strictly authorized)
+      if (method === 'POST' && sub === '/exports') {
+        const body = await readJsonBody(req)
+        const format = (body.format || 'json') as ExportFormat
+        const noteIds = Array.isArray(body.noteIds) ? body.noteIds.map(String) : undefined
+        const out = core.agentExport(agent, {
+          format,
+          noteIds,
+          includeTrash: Boolean(body.includeTrash),
+        })
+        if (body.raw === true || req.headers.accept === 'application/octet-stream') {
+          res.writeHead(200, {
+            'content-type': out.mime,
+            'content-disposition': `attachment; filename="${encodeURIComponent(out.filename)}"`,
+            'cache-control': 'no-store',
+          })
+          res.end(out.data)
+          return
+        }
+        return sendJson(res, 200, {
+          format: out.format,
+          filename: out.filename,
+          mime: out.mime,
+          noteCount: out.noteCount,
+          assetCount: out.assetCount,
+          ...(format !== 'zip' ? { content: out.data.toString('utf8') } : {}),
+          dataBase64: out.data.toString('base64'),
+        })
+      }
+
+      if (method === 'POST' && sub === '/imports') {
+        const body = await readJsonBody(req)
+        const format = (body.format || 'json') as ExportFormat
+        const rawData =
+          typeof body.dataBase64 === 'string'
+            ? Buffer.from(body.dataBase64, 'base64')
+            : typeof body.content === 'string'
+              ? body.content
+              : Buffer.alloc(0)
+        const out = core.agentImport(agent, {
+          format,
+          data: rawData,
+          policy: body.policy as ImportConflictPolicy | undefined,
+          targetFolderId: body.targetFolderId ? String(body.targetFolderId) : undefined,
+          dryRun: Boolean(body.dryRun),
+          filename: body.filename ? String(body.filename) : undefined,
+        })
+        return sendJson(res, out.dryRun ? 200 : 201, out)
       }
 
       throw new CoreError(404, 'NOT_FOUND', '找不到指定的 API 端點')

@@ -219,6 +219,38 @@ const TOOLS = [
       properties: { batch_id: { type: 'string' } },
     },
   },
+  {
+    name: 'export_notes',
+    description:
+      '[唯讀] 匯出授權可見的筆記（format: markdown、json、zip）。嚴格套用隱私與權限投影，絕不包含未授權私密原文或私密附件。',
+    inputSchema: {
+      type: 'object',
+      required: ['format'],
+      properties: {
+        format: { type: 'string', enum: ['markdown', 'json', 'zip'] },
+        note_ids: { type: 'array', items: { type: 'string' } },
+        include_trash: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'import_notes',
+    description:
+      '[寫入] 預覽或匯入 Markdown、JSON 或 ZIP 筆記（需 createNote 權限；建議先設 dry_run=true 預覽衝突與遺失引用）。',
+    inputSchema: {
+      type: 'object',
+      required: ['format'],
+      properties: {
+        format: { type: 'string', enum: ['markdown', 'json', 'zip'] },
+        content: { type: 'string', description: 'Markdown 或 JSON 純文字內容' },
+        data_base64: { type: 'string', description: 'ZIP 或二進位檔案的 Base64 內容' },
+        policy: { type: 'string', enum: ['keep_both', 'skip', 'overwrite'] },
+        target_folder_id: { type: 'string' },
+        dry_run: { type: 'boolean' },
+        filename: { type: 'string' },
+      },
+    },
+  },
 ]
 
 function argValue(flag: string): string | undefined {
@@ -400,6 +432,28 @@ async function callTool(name: string, args: Record<string, unknown>) {
         `/api/v1/batches/${encodeURIComponent(String(args.batch_id))}/undo`,
       )
       break
+    case 'export_notes':
+      res = await apiRequest(baseUrl, token, 'POST', '/api/v1/exports', {
+        body: {
+          format: args.format,
+          noteIds: args.note_ids,
+          includeTrash: args.include_trash,
+        },
+      })
+      break
+    case 'import_notes':
+      res = await apiRequest(baseUrl, token, 'POST', '/api/v1/imports', {
+        body: {
+          format: args.format,
+          content: args.content,
+          dataBase64: args.data_base64,
+          policy: args.policy,
+          targetFolderId: args.target_folder_id,
+          dryRun: args.dry_run,
+          filename: args.filename,
+        },
+      })
+      break
     default:
       return {
         isError: true,
@@ -423,7 +477,7 @@ async function handleRequest(req: RpcRequest) {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {}, resources: {} },
-            serverInfo: { name: 'my-ehome-mcp', version: '0.2.0' },
+            serverInfo: { name: 'my-ehome-mcp', version: '0.3.0' },
           },
         })
       case 'ping':
