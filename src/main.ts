@@ -8,6 +8,7 @@ import {
   stopCoreDaemon,
   type CoreStateFile,
 } from './client'
+import { authorizeGoogle, googleClient } from './google-oauth'
 import type {
   Asset,
   CompoundSearchFilter,
@@ -281,6 +282,26 @@ if (!app.requestSingleInstanceLock()) {
         })
         return res.canceled || !res.filePaths.length ? null : res.filePaths[0]
       })
+      let googleLogin: AbortController | null = null
+      ipcMain.handle('sync-gdrive-login', async () => {
+        const client = googleClient()
+        if (!client) throw new Error('此版本尚未設定 Google 登入用戶端')
+        googleLogin?.abort()
+        const login = (googleLogin = new AbortController())
+        try {
+          const tokens = await authorizeGoogle({
+            client,
+            openBrowser: (url) => shell.openExternal(url),
+            signal: login.signal,
+          })
+          const res = await internalCall('POST', '/sync/gdrive/auth', tokens)
+          if (!win.isDestroyed()) win.focus()
+          return res
+        } finally {
+          if (googleLogin === login) googleLogin = null
+        }
+      })
+      ipcMain.handle('sync-gdrive-cancel-login', () => googleLogin?.abort())
       ipcMain.handle('asset-local-status', (_, hashes: string[]) =>
         internalCall('POST', '/assets/local-status', { hashes }),
       )

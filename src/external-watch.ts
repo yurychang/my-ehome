@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { LibraryStore } from './library.ts'
 import {
-  canMove,
+  validParent,
   normalize,
   runsToHtml,
   runsToText,
@@ -202,8 +202,12 @@ export function scanExternalNoteFiles(
 
     const incoming = check.entry
     // Check cycle before adopting
-    if (incoming.parent && !canMove(nextItems, incoming, incoming.parent)) {
-      const reason = '外部 JSON 造成父子循環歸屬，已保留上一有效版本'
+    const parentTrashed =
+      !incoming.deletedAt &&
+      incoming.parent !== existing?.parent &&
+      nextItems.some((x) => x.id === incoming.parent && x.deletedAt)
+    if (!validParent(nextItems, incoming) || parentTrashed) {
+      const reason = '外部 JSON 的父項無效或造成循環歸屬，已保留上一有效版本'
       const dup = existingIssues.find((x) => !x.resolved && x.noteId === id && x.reason === reason)
       if (!dup) {
         newIssues.push({

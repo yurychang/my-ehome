@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
 import { CoreError, CoreService } from './core.ts'
+import type { GoogleTokens } from './google-oauth.ts'
 import type {
   BatchMode,
   BatchOperation,
@@ -241,6 +242,10 @@ export async function startCoreHttpServer(
               (body.mode || 'merge') as SyncInitialMode,
             ),
           )
+        }
+        if (method === 'POST' && sub === '/sync/gdrive/auth') {
+          const body = (await readJsonBody(req)) as unknown as GoogleTokens
+          return sendJson(res, 200, await core.userSyncSetGDriveAuth(body))
         }
         if (method === 'POST' && sub === '/sync/disconnect') {
           return sendJson(res, 200, core.userSyncDisconnect())

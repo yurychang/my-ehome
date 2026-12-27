@@ -620,6 +620,13 @@ export function below(items: Entry[], id: string) {
   return set
 }
 
+/** 歸屬結構是否有效: 父項存在、資料夾不在筆記內，且沒有循環。父項在垃圾桶內仍屬有效。 */
+export function validParent(items: Entry[], n: Entry) {
+  if (!n.parent) return true
+  const p = items.find((x) => x.id === n.parent)
+  return !!p && (!n.folder || p.folder) && !below(items, n.id).has(n.parent)
+}
+
 export function canMove(items: Entry[], n: Entry, target: string) {
   const p = items.find((x) => x.id === target)
   return (
@@ -839,9 +846,24 @@ export type SyncGitHubConfig = {
 export type SyncGDriveConfig = {
   folderId: string
   folderName: string
-  accessToken: string
-  refreshToken?: string
+  /** 測試或自訂端點使用。一般登入的憑證由核心另存於 .local/gdrive-auth.json。 */
+  accessToken?: string
   apiBaseUrl?: string
+}
+
+export type GDriveAuth = {
+  accessToken: string
+  refreshToken: string
+  expiresAt: number
+  accountId: string
+  accountName: string
+}
+
+/** 可交給畫面顯示的登入狀態，不含任何憑證。 */
+export type GDriveAuthSummary = {
+  available: boolean
+  signedIn: boolean
+  accountName: string
 }
 
 export type SyncConfig = {
@@ -867,6 +889,7 @@ export type SyncConfigSummary = {
   folder?: { path: string }
   github?: { owner: string; repo: string; branch: string; private: boolean; hasToken: boolean; apiBaseUrl?: string }
   gdrive?: { folderId: string; folderName: string; hasToken: boolean; apiBaseUrl?: string }
+  gdriveAuth: GDriveAuthSummary
 }
 
 export type SyncPreview = {
@@ -1034,6 +1057,8 @@ export type Bridge = {
   syncRestoreRecoveryPoint: (id: string) => Promise<{ library: Library }>
   syncDownloadAsset: (hash: string) => Promise<{ ok: boolean; hash: string }>
   syncPickFolder: () => Promise<string | null>
+  syncGDriveLogin: () => Promise<{ auth: GDriveAuthSummary; accountChanged: boolean }>
+  syncGDriveCancelLogin: () => Promise<void>
   assetLocalStatus: (hashes: string[]) => Promise<Record<string, boolean>>
   externalIssues: () => Promise<ExternalIssue[]>
   externalDismissIssue: (id: string) => Promise<void>

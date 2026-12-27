@@ -1,5 +1,5 @@
 import { toast } from './toast'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
   RefreshCw,
   Pause,
@@ -83,8 +83,9 @@ export function SyncTab({
   const [ghToken, setGhToken] = useState('')
   const [ghPrivate, setGhPrivate] = useState(config?.github?.private ?? true)
   const [gdFolderName, setGdFolderName] = useState(config?.gdrive?.folderName || 'My EHome')
-  const [gdFolderId, setGdFolderId] = useState(config?.gdrive?.folderId || '')
-  const [gdToken, setGdToken] = useState('')
+  const [gdAuth, setGdAuth] = useState(config?.gdriveAuth)
+  const [signingIn, setSigningIn] = useState(false)
+  const keepDraft = useRef(false)
   const [autoSync, setAutoSync] = useState(config?.autoSync ?? true)
   const [downloadMode, setDownloadMode] = useState<SyncDownloadMode>(config?.downloadMode || 'full')
   const [ackPlaintext, setAckPlaintext] = useState(config?.plaintextAcknowledged ?? false)
@@ -94,6 +95,12 @@ export function SyncTab({
 
   useEffect(() => {
     if (!config) return
+    setGdAuth(config.gdriveAuth)
+    // 換帳號後重讀設定時，保留使用者正在填寫的連接選項
+    if (keepDraft.current) {
+      keepDraft.current = false
+      return
+    }
     setProvider(config.provider)
     if (config.folder?.path) setFolderPath(config.folder.path)
     if (config.github) {
@@ -104,7 +111,6 @@ export function SyncTab({
     }
     if (config.gdrive) {
       setGdFolderName(config.gdrive.folderName)
-      setGdFolderId(config.gdrive.folderId)
     }
     setAutoSync(config.autoSync)
     setDownloadMode(config.downloadMode)
@@ -134,18 +140,63 @@ export function SyncTab({
       ...(provider === 'gdrive'
         ? {
             gdrive: {
-              folderId: gdFolderId.trim(),
+              folderId: '',
               folderName: gdFolderName.trim() || 'My EHome',
-              accessToken: gdToken.trim(),
             },
           }
         : {}),
     }
   }
 
+  async function signIn() {
+    setSigningIn(true)
+    try {
+      const res = await home.syncGDriveLogin()
+      setGdAuth(res.auth)
+      if (res.accountChanged) {
+        keepDraft.current = true
+        await onRefresh()
+      }
+      return res
+    } catch (e) {
+      // 移除 Electron IPC 加上的英文前綴
+      const msg = e instanceof Error ? e.message : ''
+      throw new Error(msg.replace(/^Error invoking remote method '[^']+': (\w*Error: )?/, '') || 'Google 登入失敗')
+    } finally {
+      setSigningIn(false)
+    }
+  }
+
+  async function ensureSignedIn() {
+    if (provider === 'gdrive' && !gdAuth?.signedIn) await signIn()
+  }
+
+  async function handleSignIn() {
+    setWorking(true)
+    try {
+      const { accountChanged } = await signIn()
+      setPreview(null)
+      if (accountChanged) {
+        toast.info('已登入不同的 Google 帳號，原同步已關閉，請重新連接（本機資料保留不變）')
+      } else if (status?.provider === 'gdrive' && !status.paused) {
+        const res = await home.syncRun()
+        onLibraryChange(res.library)
+        toast.success('已重新登入並完成同步')
+        await onRefresh()
+      } else {
+        toast.success('已登入 Google Drive')
+      }
+    } catch (e) {
+      onWarn(e instanceof Error ? e.message : 'Google 登入失敗')
+    } finally {
+      setWorking(false)
+    }
+  }
+
   async function handlePreview() {
     setWorking(true)
     try {
+      await ensureSignedIn()
       const p = await home.syncPreview(buildConfig())
       setPreview(p)
     } catch (e) {
@@ -162,6 +213,7 @@ export function SyncTab({
     }
     setWorking(true)
     try {
+      await ensureSignedIn()
       const res = await home.syncConnect(buildConfig(), mode)
       onLibraryChange(res.library)
       setPreview(null)
@@ -177,6 +229,8 @@ export function SyncTab({
       setWorking(false)
     }
   }
+
+  const gdUnavailable = provider === 'gdrive' && !gdAuth?.available
 
   return (
     <div className="adminPane">
@@ -358,20 +412,51 @@ export function SyncTab({
               value={gdFolderName}
               onChange={(e) => setGdFolderName(e.target.value)}
             />
-            <input
-              placeholder="資料夾 ID（選填，留空自動建立）"
-              value={gdFolderId}
-              onChange={(e) => setGdFolderId(e.target.value)}
-            />
           </div>
-          <div className="row">
-            <input
-              type="password"
-              placeholder="Google Drive OAuth Access Token（僅存本機，不同步）"
-              value={gdToken}
-              onChange={(e) => setGdToken(e.target.value)}
-            />
-          </div>
+          {gdAuth?.available ? (
+            <div className="setting">
+              <span role="status">
+                {signingIn
+                  ? '請在瀏覽器完成 Google 登入…'
+                  : gdAuth.signedIn
+                    ? `已登入 ${gdAuth.accountName}`
+                    : '尚未登入，連接時會自動開啟瀏覽器'}
+              </span>
+              <div className="syncToolbar">
+                {signingIn ? (
+                  <button type="button" onClick={() => void home.syncGDriveCancelLogin()}>
+                    <X />
+                    取消登入
+                  </button>
+                ) : (
+                  <button type="button" disabled={working} onClick={handleSignIn}>
+                    {gdAuth.signedIn ? '重新登入或更換帳號' : '使用 Google 登入'}
+                  </button>
+                )}
+                {gdAuth.signedIn && !signingIn && (!status || status.provider === 'none') && (
+                  <button
+                    type="button"
+                    disabled={working}
+                    onClick={async () => {
+                      await home.syncDisconnect()
+                      setGdAuth({ ...gdAuth, signedIn: false, accountName: '' })
+                      setPreview(null)
+                    }}
+                  >
+                    登出
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="warnBox">
+              <AlertTriangle />
+              <div>
+                <strong>此版本尚未啟用 Google 登入</strong>
+                <small>建置時需要 google-oauth.json，設定方式見 docs/development/google-oauth.md。</small>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -429,12 +514,12 @@ export function SyncTab({
           </div>
 
           <div className="syncToolbar">
-            <button disabled={working} onClick={handlePreview}>
+            <button disabled={working || gdUnavailable} onClick={handlePreview}>
               預覽連接差異
             </button>
             <button
               className="primary"
-              disabled={working || !ackPlaintext}
+              disabled={working || !ackPlaintext || gdUnavailable}
               onClick={() => handleConnect('merge')}
             >
               <GitMerge />

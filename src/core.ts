@@ -53,6 +53,7 @@ import {
   type RevisionRecord,
   type Run,
   type SavedSearch,
+  type GDriveAuthSummary,
   type SyncConfig,
   type SyncConfigSummary,
   type SyncConflict,
@@ -101,6 +102,7 @@ import {
 } from './external-watch.ts'
 import { SyncEngine } from './sync.ts'
 import { SyncProviderError } from './sync-provider.ts'
+import type { GoogleTokens } from './google-oauth.ts'
 
 export { CoreError }
 
@@ -196,6 +198,8 @@ export class CoreService {
     if (this.autoSyncTimer) clearTimeout(this.autoSyncTimer)
     this.autoSyncTimer = setTimeout(() => {
       this.autoSyncTimer = null
+      // 同步進行中的編輯要等這次結束後再送出，不可略過
+      if (this.syncEngine.isSyncing) return this.scheduleAutoSync()
       void this.userSyncRun().catch(() => {})
     }, 800)
   }
@@ -461,7 +465,7 @@ export class CoreService {
         this.store.save(next, { actor: USER_ACTOR, summary })
         this.lib = structuredClone(next)
         this.bumpVersion()
-      })
+      }, () => this.lib)
       const curConflicts = this.syncEngine.getConflicts().length
       if (curConflicts > prevConflicts) {
         this.notify('sync_conflict', '偵測到同步衝突', `有 ${curConflicts} 篇筆記需要手動選擇合併版本。`)
@@ -474,6 +478,18 @@ export class CoreService {
       }
     } catch (err) {
       this.notify('sync_error', '同步連接失敗', err instanceof Error ? err.message : String(err))
+      this.mapSyncError(err)
+    }
+  }
+
+  async userSyncSetGDriveAuth(
+    tokens: GoogleTokens,
+  ): Promise<{ auth: GDriveAuthSummary; accountChanged: boolean }> {
+    try {
+      const res = await this.syncEngine.setGDriveAuth(tokens)
+      this.audit(USER_ACTOR, 'sync.gdrive_login', 'sync', 'gdrive', 'ok', undefined, '已登入 Google Drive')
+      return res
+    } catch (err) {
       this.mapSyncError(err)
     }
   }
@@ -491,7 +507,7 @@ export class CoreService {
         this.store.save(next, { actor: USER_ACTOR, summary })
         this.lib = structuredClone(next)
         this.bumpVersion()
-      })
+      }, false, () => this.lib)
       const status = this.userSyncStatus()
       if (status.conflictCount > prevConflicts) {
         this.notify('sync_conflict', '偵測到同步衝突', `共有 ${status.conflictCount} 篇筆記待解決衝突。`)
