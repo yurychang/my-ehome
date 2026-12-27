@@ -521,12 +521,6 @@ article {
   min-width: 0;
   min-height: 1.9em;
 }
-.rich:empty:before {
-  content: attr(data-hint);
-  color: var(--muted);
-  font-weight: 400;
-  pointer-events: none;
-}
 .block.over,
 .addBlock.over {
   box-shadow: 0 -2px var(--ink);

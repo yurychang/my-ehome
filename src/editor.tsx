@@ -222,13 +222,6 @@ function Rich({
       className="rich"
       role="textbox"
       aria-label={types[b.type]}
-      data-hint={
-        b.type === 'url'
-          ? 'https://'
-          : b.type === 'p'
-            ? '開始書寫，或輸入 / 選擇區塊'
-            : types[b.type]
-      }
       contentEditable
       suppressContentEditableWarning
       spellCheck={false}
