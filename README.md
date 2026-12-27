@@ -38,3 +38,17 @@ npm run package
 打包後可在獨立 PowerShell 工作階段設定 `$env:PACKAGED='1'` 並執行 `node tests/smoke.mjs`。測試會在 .test-data 建立隔離資料與視窗截圖，沒有連接正式筆記。
 
 [完整規格](.scratch/my-ehome/spec.md) · [路線圖](docs/product/roadmap.md) · [驗收規格](docs/development/acceptance-criteria.md) · [領域詞彙](GLOSSARY.md)
+
+## Phase 0 互動原型
+
+用瀏覽器開啟[互動原型](prototypes/my-ehome/index.html)，可重現[原型驗證紀錄](.scratch/my-ehome/issues/01-workspace.md)中的操作。這份原型保留早期配色與布局，使用範例資料，重新整理後重置。私密遮蔽只供演示，桌面版的實作時程見路線圖。
+
+在「東北角散步」選取「福隆」後點「設為私密」，或將游標移到插圖右上角，將整張圖片設為私密。按 Ctrl+K 搜尋 SEA-2048，切換眼睛圖示後再搜尋，即可比較遮蔽前後的結果。
+
+| 原型參數 | 畫面 |
+| --- | --- |
+| `?variant=A` | [筆記樹](output/playwright/A.png) |
+| `?variant=B` | [摘要瀏覽](output/playwright/B.png) |
+| `?variant=C` | [筆記資訊](output/playwright/C.png) |
+
+另見[窄視窗](output/playwright/narrow.png)、[深色介面](output/playwright/dark.png)與[小螢幕排版](output/playwright/mobile.png)。
