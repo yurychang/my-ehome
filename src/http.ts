@@ -155,6 +155,9 @@ export async function startCoreHttpServer(
           throw new CoreError(401, 'UNAUTHORIZED', '未經授權的內部通道呼叫')
         }
         const sub = path.slice('/internal'.length)
+        if (method === 'GET' && sub === '/ping') {
+          return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.4.0' })
+        }
         if (method === 'GET' && sub === '/library') return sendJson(res, 200, core.userLoad())
         if (method === 'PUT' && sub === '/library') {
           const lib = (await readJsonBody(req)) as unknown as Library

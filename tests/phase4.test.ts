@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CoreService } from '../src/core.ts'
+import { coreStatePath, ensureCoreDaemon, stopCoreDaemon } from '../src/client.ts'
 import { startCoreHttpServer } from '../src/http.ts'
 import { parseZip } from '../src/zip.ts'
 import {
@@ -446,5 +447,40 @@ test('P4 所有新增內容類型（音訊/影片/PDF/進階圖片/日期/地點
     rmSync(dirB, { recursive: true, force: true })
     rmSync(dirImp, { recursive: true, force: true })
     rmSync(syncFolder, { recursive: true, force: true })
+  }
+})
+
+// ============================================================================
+// Regression: Stale core.json secret MUST NEVER cause 401 on daemon startup
+// ============================================================================
+test('回歸測試: 殘留過期 core.json 時啟動核心必驗證新內部金鑰，不發生 401 未授權錯誤', async () => {
+  const dir = tempDir('ehome-stale-core-')
+  try {
+    mkdirSync(join(dir, '.local'), { recursive: true })
+    // Write a stale core.json with dead PID and old secret
+    writeFileSync(
+      coreStatePath(dir),
+      JSON.stringify({
+        pid: 999999,
+        host: '127.0.0.1',
+        port: 47831,
+        baseUrl: 'http://127.0.0.1:47831',
+        internalSecret: 'stale-old-secret-that-must-not-be-returned',
+        dataDir: dir,
+        startedAt: Date.now() - 60000,
+      }),
+      'utf8',
+    )
+
+    const state = await ensureCoreDaemon(dir, { port: 0 })
+    assert.notEqual(state.internalSecret, 'stale-old-secret-that-must-not-be-returned')
+    const res = await fetch(`${state.baseUrl}/internal/library`, {
+      headers: { 'x-ehome-internal': state.internalSecret },
+    })
+    assert.equal(res.status, 200, '啟動後應立刻能以新金鑰讀取筆記庫')
+  } finally {
+    await stopCoreDaemon(dir).catch(() => {})
+    await new Promise((r) => setTimeout(r, 200))
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })

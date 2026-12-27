@@ -41,7 +41,12 @@ if (!app.requestSingleInstanceLock()) {
         port: process.env.EHOME_TEST_DIR ? 0 : undefined,
       })
 
-      async function internalCall<T>(method: string, path: string, body?: unknown): Promise<T> {
+      async function internalCall<T>(
+        method: string,
+        path: string,
+        body?: unknown,
+        retried = false,
+      ): Promise<T> {
         if (!coreState || !(await checkCoreHealth(coreState.baseUrl, 400))) {
           const fresh = readCoreState(dataDir)
           if (fresh && (await checkCoreHealth(fresh.baseUrl, 400))) {
@@ -63,6 +68,18 @@ if (!app.requestSingleInstanceLock()) {
           headers,
           body: payload,
         })
+        if (res.status === 401 && !retried) {
+          // Daemon may have restarted with a fresh internalSecret -> reload core.json and retry once
+          const fresh = readCoreState(dataDir)
+          if (fresh && fresh.internalSecret !== coreState.internalSecret) {
+            coreState = fresh
+            return internalCall<T>(method, path, body, true)
+          }
+          coreState = await ensureCoreDaemon(dataDir, {
+            port: process.env.EHOME_TEST_DIR ? 0 : undefined,
+          })
+          return internalCall<T>(method, path, body, true)
+        }
         const text = await res.text()
         const json = text ? JSON.parse(text) : null
         if (!res.ok) {

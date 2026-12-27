@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -38,6 +38,8 @@ export function readCoreState(dataDir: string): CoreStateFile | null {
   }
 }
 
+export const EXPECTED_CORE_VERSION = '0.4.0'
+
 export async function checkCoreHealth(baseUrl: string, timeoutMs = 1000): Promise<boolean> {
   try {
     const ctrl = new AbortController()
@@ -47,6 +49,28 @@ export async function checkCoreHealth(baseUrl: string, timeoutMs = 1000): Promis
     return res.ok
   } catch {
     return false
+  }
+}
+
+export async function checkCoreInternalAuth(
+  state: CoreStateFile,
+  timeoutMs = 1000,
+): Promise<{ ok: boolean; version?: string; pid?: number }> {
+  try {
+    const ctrl = new AbortController()
+    const t = setTimeout(() => ctrl.abort(), timeoutMs)
+    const res = await fetch(`${state.baseUrl}/internal/ping`, {
+      headers: { 'x-ehome-internal': state.internalSecret },
+      signal: ctrl.signal,
+    })
+    clearTimeout(t)
+    if (!res.ok) return { ok: false }
+    const data = (await res.json()) as { ok?: boolean; version?: string; pid?: number }
+    if (!data?.ok) return { ok: false }
+    if (data.pid && state.pid && data.pid !== state.pid) return { ok: false }
+    return { ok: true, version: data.version, pid: data.pid }
+  } catch {
+    return { ok: false }
   }
 }
 
@@ -72,9 +96,25 @@ export async function ensureCoreDaemon(
 ): Promise<CoreStateFile> {
   const existing = readCoreState(dataDir)
   if (existing && (await checkCoreHealth(existing.baseUrl))) {
-    return existing
+    const auth = await checkCoreInternalAuth(existing)
+    if (auth.ok && auth.version === EXPECTED_CORE_VERSION) {
+      return existing
+    }
+    // Existing daemon is an older version (e.g. pre-/internal/ping) or mismatched -> gracefully restart it
+    await stopCoreDaemon(dataDir).catch(() => {})
+    await new Promise((r) => setTimeout(r, 250))
   }
+
   mkdirSync(join(dataDir, '.local'), { recursive: true })
+  // Remove stale core.json before spawning so the polling loop can never match an outdated secret!
+  const stateFile = coreStatePath(dataDir)
+  if (existsSync(stateFile)) {
+    try {
+      unlinkSync(stateFile)
+    } catch {}
+  }
+
+  const spawnedAt = Date.now()
   const cmd = resolveDaemonCommand()
   const extraArgs = ['--dir', dataDir]
   if (opts.port !== undefined) extraArgs.push('--port', String(opts.port))
@@ -90,7 +130,10 @@ export async function ensureCoreDaemon(
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 120))
     const state = readCoreState(dataDir)
-    if (state && (await checkCoreHealth(state.baseUrl, 500))) {
+    if (!state) continue
+    if (child.pid && state.pid !== child.pid && state.startedAt < spawnedAt) continue
+    const auth = await checkCoreInternalAuth(state, 500)
+    if (auth.ok) {
       return state
     }
   }
