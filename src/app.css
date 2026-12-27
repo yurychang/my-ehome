@@ -220,9 +220,25 @@ footer,
   font-size: 13px;
   padding: 5px 8px;
 }
-.sec > button > svg:last-child:not(:only-child) {
-  margin-left: auto;
-  width: 13px;
+.sec > button[aria-expanded] {
+  font-size: 12px;
+  font-weight: 600;
+  background: transparent;
+  gap: 6px;
+}
+.sec > button[aria-expanded]:focus-visible {
+  outline: none;
+}
+.sec > button[aria-expanded] svg {
+  border-radius: 3px;
+  padding: 1px;
+}
+.sec > button[aria-expanded]:hover svg {
+  background: var(--hover);
+}
+.sec > button[aria-expanded]:focus-visible svg {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
 }
 .sec small {
   margin-left: auto;
@@ -302,15 +318,24 @@ footer,
   padding: 0 7px;
 }
 button.tag {
-  padding: 2px 8px;
+  padding: 1px 7px;
   font-size: 12px;
   min-height: 23px;
-  background: var(--wash);
-  color: var(--ink);
+  background: var(--paper);
+  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 24%, var(--paper));
   border-radius: 5px;
 }
-.tag:hover {
-  box-shadow: inset 0 0 0 1px var(--ink);
+button.tag:hover {
+  border-color: var(--muted);
+  color: var(--txt);
+}
+button.tag[aria-current='true'] {
+  color: var(--ink);
+  border-color: currentColor;
+}
+button.tag:focus-visible {
+  outline-offset: 1px;
 }
 footer {
   border-top: 1px solid var(--stroke);
@@ -1728,10 +1753,6 @@ nav > .wide, footer .wide {
 }
 nav > .wide svg, footer .wide svg {
   color: var(--muted);
-}
-nav .sec > button[aria-expanded] {
-  font-size: 12px;
-  font-weight: 600;
 }
 .treeIcon {
   flex: none;

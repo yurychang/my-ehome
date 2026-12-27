@@ -655,15 +655,14 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     void refreshAdminData()
   }
 
-  function section(key: string, icon: ReactNode, body: ReactNode, action?: ReactNode) {
+  function section(key: string, body: ReactNode, action?: ReactNode) {
     const closed = p.collapsed.includes(key)
     return (
       <section>
         <div className="sec">
           <button aria-expanded={!closed} onClick={() => toggle(key)}>
-            {icon}
-            {key}
             {closed ? <ChevronRight /> : <ChevronDown />}
+            {key}
           </button>
           {action}
         </div>
@@ -727,7 +726,6 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             )}
             {activeLive.some((x) => x.fav) && section(
               '我的最愛',
-              <Star />,
               activeLive
                 .filter((x) => x.fav)
                 .map((x) => (
@@ -739,7 +737,6 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             )}
             {section(
               '筆記',
-              <NotebookPen />,
               children('').map((x) => tree(x)),
               <>
                 <button title="新增資料夾" onClick={() => open('新增資料夾', '')}>
@@ -752,10 +749,9 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             )}
             {section(
               '標籤',
-              <Tag />,
               <div className="tags">
                 {tags.map((t) => (
-                  <button className="tag" key={t} onClick={() => show('#' + t)}>
+                  <button className="tag" key={t} aria-current={panel === '#' + t} onClick={() => show('#' + t)}>
                     # {t}
                   </button>
                 ))}
@@ -1125,7 +1121,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 </div>
                 <div className="meta">
                   {n.tags.map((t) => (
-                    <button className="tag" key={t} onClick={() => show('#' + t)}>
+                    <button className="tag" key={t} aria-current={panel === '#' + t} onClick={() => show('#' + t)}>
                       # {t}
                     </button>
                   ))}

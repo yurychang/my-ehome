@@ -308,7 +308,7 @@ export function QuickNotePane({
           {draft.tags.map((t) => (
             <button
               key={t}
-              className="active"
+              className="tag"
               onClick={() => updateDraft({ tags: draft.tags.filter((x) => x !== t) })}
             >
               #{t} ×
