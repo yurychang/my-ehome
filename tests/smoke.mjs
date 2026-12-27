@@ -1,0 +1,164 @@
+import { _electron } from 'playwright-core'
+import electron from 'electron'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import assert from 'node:assert/strict'
+mkdirSync('.test-data', { recursive: true })
+const dir = mkdtempSync(resolve('.test-data/desktop-'))
+let app, w
+const launch = async () => {
+  app = await _electron.launch({
+    executablePath: process.env.PACKAGED ? resolve('release/My EHome/My EHome.exe') : electron,
+    args: process.env.PACKAGED ? [] : ['.'],
+    env: { ...process.env, EHOME_TEST_DIR: dir },
+    timeout: 18000,
+  })
+  w = await app.firstWindow({ timeout: 12000 })
+  w.setDefaultTimeout(4000)
+  w.on('pageerror', (e) => console.error(e.message))
+  w.on('console', (m) => {
+    if (m.type() === 'error') console.log(m.text())
+  })
+  await w.waitForSelector('.title')
+}
+const click = (s) => w.locator(s).first().click()
+const action = (s) => w.getByRole('button', { name: s, exact: true }).first().click()
+const press = (s) => w.keyboard.press(s)
+const clip = async (name) => {
+  await w.waitForTimeout(440)
+  writeFileSync(
+    '.test-data/' + name + '.png',
+    await app.evaluate(async ({ BrowserWindow }) =>
+      (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG(),
+    ),
+  )
+}
+const shutdown = async () => {
+  const exited = app.waitForEvent('close', { timeout: 9000 })
+  await app.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0].close()
+  })
+  await exited
+  app = undefined
+}
+try {
+  await launch()
+  await clip('empty')
+  await w.locator('.title').fill('東北角散步')
+  await w
+    .locator('.rich')
+    .first()
+    .fill('週六早上從福隆出發，沿著海岸線騎到石城。回程在燈塔旁的草坡上坐一會兒。')
+  await action('加入標籤')
+  await w.locator('form input').fill('旅行')
+  await press('Enter')
+  await press('Escape')
+  await action('新增區塊')
+  await action('標題 2')
+  await w.locator('.h2 .rich').fill('出發前')
+  await action('新增區塊')
+  await action('勾選框')
+  await w.locator('.check .rich').fill('整理相機包')
+  await press('End')
+  await press('Enter')
+  await press('Tab')
+  await w.keyboard.insertText('充飽備用電池')
+  await press('Enter')
+  await w.keyboard.insertText('帶上底片')
+  await w.locator('.check input').nth(1).click()
+  assert(
+    await w
+      .locator('.check input')
+      .first()
+      .evaluate((e) => e.indeterminate),
+  )
+  await action('加入最愛')
+  await clip('desk')
+  await action('設定')
+  await clip('settings')
+  await w.locator('input[type=color]').fill('#915234')
+  assert.equal(
+    await w.locator('.app').evaluate((e) => e.style.getPropertyValue('--accent')),
+    '#915234',
+  )
+  await action('玫瑰')
+  await action('深色')
+  await press('Escape')
+  await clip('night')
+  await press('Control+k')
+  await w.locator('.dialog input').fill('草坡')
+  await w.locator('.results button').first().click()
+  await shutdown()
+  await launch()
+  assert.equal(await w.locator('.title').inputValue(), '東北角散步')
+  assert.equal(await w.locator('.check').count(), 3)
+  assert.equal(await w.locator('.app.dark').count(), 1)
+  assert.equal(
+    await w.locator('.app').evaluate((e) => e.style.getPropertyValue('--accent')),
+    '#b5495c',
+  )
+  await action('筆記選單')
+  await action('移至垃圾桶')
+  await action('垃圾桶')
+  await click('.deleted button')
+  assert.equal(await w.locator('.title').inputValue(), '東北角散步')
+  await action('新增筆記')
+  await w.locator('.title').fill('旅程紀錄')
+  await action('新增區塊')
+  await action('筆記連結')
+  await click('.options button')
+  await w.locator('input[type=file]').setInputFiles(resolve('.test-data/desk.png'))
+  await w.waitForFunction(() => document.querySelector('figure img')?.naturalWidth > 0)
+  await action('新增區塊')
+  await action('表格')
+  await w.locator('td input').first().fill('福隆')
+  await action('新增資料夾')
+  await w.locator('form input').fill('生活')
+  await press('Enter')
+  await action('筆記選單')
+  await action('移動')
+  await click('.results button:has-text("生活")')
+  await action('筆記選單')
+  await action('新增子頁面')
+  await w.locator('.title').fill('火車時刻')
+  await press('Control+k')
+  await w.locator('.dialog input').fill('desk.png')
+  await click('.results button')
+  assert.equal(await w.locator('.title').inputValue(), '旅程紀錄')
+  await shutdown()
+  await launch()
+  await w.waitForFunction(() => document.querySelector('figure img')?.naturalWidth > 0)
+  assert.equal(await w.locator('td input').first().inputValue(), '福隆')
+  await click('.reference')
+  assert.equal(await w.locator('.title').inputValue(), '東北角散步')
+  const dimensions = await w.evaluate(() => {
+    const nav = [...document.querySelectorAll('nav .sec')].map((e) => [
+      e.textContent,
+      e.getBoundingClientRect().left,
+    ])
+    return [
+      document.querySelector('.brand').offsetHeight,
+      document.querySelector('.search').offsetHeight,
+      nav.slice(-2),
+    ]
+  })
+  console.log('品牌列、搜尋列與標籤和垃圾桶位置', dimensions)
+  assert.equal(dimensions[2][0][1], dimensions[2][1][1])
+  console.log(
+    '視窗重開、主色與主題、搜尋、巢狀勾選、標籤、回收還原、附件、資料夾、子頁面與表格通過',
+  )
+  await shutdown()
+} catch (e) {
+  if (w && !w.isClosed()) {
+    await clip('failed').catch(() => {})
+    console.log(
+      await w
+        .locator('body')
+        .innerText()
+        .catch(() => ''),
+    )
+  }
+  throw e
+} finally {
+  if (app) await app.close().catch(() => {})
+}

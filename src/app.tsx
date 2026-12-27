@@ -1,0 +1,1003 @@
+import { createRoot } from 'react-dom/client'
+import { useState, useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
+import {
+  Search,
+  Star,
+  Folder,
+  FolderPlus,
+  FilePlus2,
+  FileText,
+  Plus,
+  Clock3,
+  Settings,
+  Trash2,
+  ChevronRight,
+  ChevronDown,
+  Tag,
+  Pin,
+  Copy,
+  PanelLeft,
+  PanelRight,
+  List,
+  Ellipsis,
+  X,
+  Check,
+  RotateCcw,
+  ArrowRightLeft,
+  Sun,
+  Moon,
+  Monitor,
+  FolderOpen,
+  ArchiveRestore,
+  Palette,
+  NotebookPen,
+} from 'lucide-react'
+import {
+  defaults,
+  uid,
+  block,
+  entry,
+  label,
+  sorted,
+  change,
+  trash,
+  restore,
+  canMove,
+  searchable,
+  type Entry,
+  type Prefs,
+  type Library,
+  type Hit,
+} from './model'
+import { Editor } from './editor'
+import './app.css'
+
+const home = window.home,
+  root = createRoot(document.getElementById('root')!)
+const colors = {
+  陶土: '#bc5834',
+  琥珀: '#b8751c',
+  紅茶: '#965237',
+  玫瑰: '#b5495c',
+  森林: '#347663',
+  靛藍: '#5355b2',
+}
+const when = (t: number) =>
+  new Date(t).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' })
+function themeColor(hex: string, dark: boolean) {
+  let rgb = hex.match(/[0-9a-f]{2}/gi)!.map((v) => parseInt(v, 16))
+  function luminance() {
+    const [r, g, b] = rgb
+      .map((v) => v / 255)
+      .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+    return r * 0.2126 + g * 0.7152 + b * 0.0722
+  }
+  while (dark ? luminance() < 0.42 : luminance() > 0.12)
+    rgb = rgb.map((c) => (dark ? c + (255 - c) * 0.08 : c * 0.92))
+  return 'rgb(' + rgb.map(Math.round).join(',') + ')'
+}
+function App({ initial }: { initial: Library }) {
+  const [lib, setLib] = useState(initial),
+    latest = useRef(initial)
+  const [status, setStatus] = useState('已儲存'),
+    [warning, warn] = useState('')
+  const [dialog, modal] = useState(''),
+    [panel, show] = useState(''),
+    [sidebar, side] = useState(true)
+  const [query, querySet] = useState(''),
+    [hits, results] = useState<Hit[]>([]),
+    [input, type] = useState('')
+  const [menu, menuSet] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [subject, subjectSet] = useState(''),
+    [over, overSet] = useState('')
+  const [systemDark, setSystemDark] = useState(matchMedia('(prefers-color-scheme:dark)').matches)
+  const drag = useRef(''),
+    timer = useRef(0),
+    writing = useRef<Promise<void> | null>(null),
+    saved = useRef(initial),
+    jobs = useRef(new Set<Promise<void>>())
+  const { prefs: p, items } = lib,
+    live = items.filter((x) => !x.deletedAt),
+    dead = items.filter((x) => x.deletedAt)
+  const get = (id: string) => live.find((n) => n.id === id)
+  const n = get(p.current),
+    target = get(subject),
+    ctx = get(menu?.id || '')
+  const dark = p.mode === 'system' ? systemDark : p.mode === 'dark'
+  const tags = [...new Set(live.flatMap((x) => x.tags))].sort()
+  const children = (id: string) => sorted(live.filter((x) => x.parent === id))
+  const path = (x: Entry) => {
+    let a = [x]
+    let parent = get(x.parent)
+    while (parent && !a.includes(parent)) {
+      a.unshift(parent)
+      parent = get(parent.parent)
+    }
+    return a
+  }
+  const folder = get(panel)
+  const listing =
+    panel === '最近開啟'
+      ? p.recent.map(get).filter((x): x is Entry => !!x)
+      : panel === '垃圾桶'
+        ? dead
+        : panel.startsWith('#')
+          ? live.filter((x) => x.tags.includes(panel.slice(1)))
+          : children(folder?.id || '')
+  function busy(promise: Promise<void>) {
+    jobs.current.add(promise)
+    promise
+      .catch(() => warn('無法處理檔案，請確認檔案權限與可用空間。'))
+      .finally(() => jobs.current.delete(promise))
+  }
+  async function flush() {
+    clearTimeout(timer.current)
+    if (writing.current) return writing.current
+    const job = (async () => {
+      while (saved.current !== latest.current) {
+        const snapshot = latest.current
+        try {
+          await home.save(snapshot)
+          saved.current = snapshot
+        } catch {
+          setStatus('寫入失敗')
+          throw Error('無法儲存')
+        }
+      }
+      setStatus('已儲存')
+    })()
+    writing.current = job
+    try {
+      await job
+    } finally {
+      writing.current = null
+    }
+  }
+  function commit(next: Library) {
+    latest.current = next
+    setLib(next)
+    setStatus('儲存中')
+    clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => flush().catch(() => {}), 280)
+  }
+  function prefs(patch: Partial<Prefs>) {
+    const l = latest.current
+    commit({ ...l, prefs: { ...l.prefs, ...patch } })
+  }
+  function patch(id: string, data: Partial<Entry>) {
+    const l = latest.current
+    commit({ ...l, items: change(l.items, id, data) })
+  }
+  function close() {
+    modal('')
+    menuSet(null)
+    type('')
+  }
+  function open(kind: string, id = n?.id || '') {
+    close()
+    subjectSet(id)
+    modal(kind)
+    if (kind === '搜尋') querySet('')
+    if (kind === '重新命名') type(get(id)?.title || '')
+  }
+  function go(id: string, bid = '', all = latest.current.items) {
+    close()
+    const a = all.find((x) => x.id === id && !x.deletedAt)
+    if (!a) return
+    if (a.folder) {
+      show(id)
+      return
+    }
+    const pr = latest.current.prefs
+    commit({
+      items: all,
+      prefs: {
+        ...pr,
+        current: id,
+        recent: [id, ...pr.recent.filter((i) => i !== id)].slice(0, 25),
+        collapsed: pr.collapsed.filter((k) => !path(a).some((x) => x.id === k && k !== id)),
+        hideDone: bid ? false : pr.hideDone,
+      },
+    })
+    if (panel === '垃圾桶' || (panel && panel !== '資訊' && !listing.some((x) => x.id === id)))
+      show('')
+    requestAnimationFrame(() => {
+      const scroll = document.querySelector('main')!
+      scroll.scrollTop = 0
+      const row = document.getElementById('b' + bid)
+      if (row) {
+        row.scrollIntoView({ block: 'center' })
+        row.animate([{ background: 'var(--wash)' }, { background: 'transparent' }], {
+          duration: 2000,
+        })
+      }
+    })
+  }
+  function add(parent = '', isFolder = false) {
+    const x = entry(parent, isFolder, isFolder ? input.trim() : '')
+    if (isFolder && !x.title) return
+    const l = latest.current,
+      items = [...l.items, x]
+    if (isFolder) {
+      commit({
+        items,
+        prefs: { ...l.prefs, collapsed: l.prefs.collapsed.filter((k) => k !== parent) },
+      })
+      show(x.id)
+      close()
+    } else {
+      go(x.id, '', items)
+      show('')
+      requestAnimationFrame(() => document.querySelector<HTMLElement>('.rich')?.focus())
+    }
+  }
+  function move(x: Entry, parent: string, before?: Entry) {
+    if (!canMove(items, x, parent)) return
+    let next = change(items, x.id, { parent, pinned: before?.pinned ?? x.pinned })
+    let siblings = sorted(next.filter((v) => v.parent === parent && v.id !== x.id && !v.deletedAt))
+    const index = before ? siblings.findIndex((v) => v.id === before.id) : siblings.length
+    siblings.splice(
+      index,
+      0,
+      next.find((v) => v.id === x.id)!,
+    )
+    const orders = new Map(siblings.map((v, i) => [v.id, i + 1]))
+    next = next.map((v) =>
+      orders.has(v.id) ? { ...v, order: orders.get(v.id)!, revision: uid() } : v,
+    )
+    commit({ items: next, prefs: { ...p, collapsed: p.collapsed.filter((k) => k !== parent) } })
+    show('')
+    close()
+  }
+  function duplicate(x: Entry) {
+    const copy = {
+      ...entry(x.parent),
+      title: label(x) + ' 副本',
+      blocks: x.blocks.map((b) => ({ ...b, id: uid(), revision: uid() })),
+      tags: x.tags,
+    }
+    go(copy.id, '', [...items, copy])
+  }
+  function remove(x: Entry) {
+    const all = trash(items, x.id),
+      current =
+        all.find((t) => !t.deletedAt && t.id === p.current) ??
+        all.find((t) => !t.deletedAt && !t.folder)
+    commit({ items: all, prefs: { ...p, current: current?.id || '' } })
+    show('')
+    close()
+  }
+  function undoDelete(x: Entry) {
+    const all = restore(items, x.id)
+    if (x.folder) {
+      commit({ items: all, prefs: p })
+      show(x.id)
+    } else go(x.id, '', all)
+  }
+  function toggle(k: string) {
+    prefs({
+      collapsed: p.collapsed.includes(k) ? p.collapsed.filter((v) => v !== k) : [...p.collapsed, k],
+    })
+  }
+  function context(id: string, x: number, y: number) {
+    menuSet({ id, x: Math.min(innerWidth - 216, x), y: Math.min(innerHeight - 318, y) })
+  }
+  useEffect(() => {
+    const scheme = matchMedia('(prefers-color-scheme:dark)')
+    scheme.onchange = () => setSystemDark(scheme.matches)
+    home.onClosing(async () => {
+      await Promise.allSettled(jobs.current)
+      try {
+        await flush()
+        home.close()
+      } catch {
+        warn('尚有未儲存的變更，請重試後再關閉。')
+      }
+    })
+    const key = (e: KeyboardEvent) => {
+      if (e.isComposing) return
+      if (e.key === 'Escape') {
+        close()
+        return
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        open('搜尋')
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        add()
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        flush().catch(() => {})
+      }
+    }
+    document.addEventListener('keydown', key)
+    document.addEventListener('pointerdown', (e) => {
+      if (!(e.target as Element).closest('.options')) menuSet(null)
+    })
+  }, [])
+  useEffect(() => {
+    if (dialog !== '搜尋') return
+    let cancel = false
+    results([])
+    flush()
+      .then(() => home.search(query.trim()))
+      .then((r) => {
+        if (!cancel) results(r)
+      })
+      .catch(() => {
+        if (!cancel) results([])
+      })
+    return () => {
+      cancel = true
+    }
+  }, [query, dialog])
+  function tree(x: Entry, depth = 0): ReactNode {
+    const kids = children(x.id),
+      expanded = !p.collapsed.includes(x.id),
+      active = x.folder ? panel === x.id : !panel && p.current === x.id
+    return (
+      <div key={x.id} className="branch">
+        <div
+          draggable
+          className={'node ' + (active ? 'active ' : '') + (over === x.id ? 'drop' : '')}
+          onContextMenu={(e) => {
+            e.preventDefault()
+            context(x.id, e.clientX, e.clientY)
+          }}
+          onDragStart={(e) => {
+            drag.current = x.id
+            e.dataTransfer.setData('text/plain', x.id)
+          }}
+          onDragOver={(e) => {
+            if (drag.current) {
+              e.preventDefault()
+              overSet(x.id)
+            }
+          }}
+          onDragEnd={() => {
+            drag.current = ''
+            overSet('')
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            const a = get(drag.current)
+            if (a && a !== x) {
+              const before = e.clientY - e.currentTarget.getBoundingClientRect().top < 10
+              move(a, before ? x.parent : x.id, before ? x : undefined)
+            }
+            drag.current = ''
+            overSet('')
+          }}
+        >
+          {kids.length ? (
+            <button title={expanded ? '收合' : '展開'} onClick={() => toggle(x.id)}>
+              {expanded ? <ChevronDown /> : <ChevronRight />}
+            </button>
+          ) : (
+            <span className="spacer" />
+          )}
+          <button className="grow" title={label(x)} onClick={() => go(x.id)}>
+            {x.folder ? <Folder className="folderIcon" /> : <FileText />}
+            <span>{label(x)}</span>
+            {x.pinned && <Pin />}
+          </button>
+          <button
+            className="more"
+            aria-label={label(x) + ' 的選單'}
+            onClick={(e) => context(x.id, e.clientX, e.clientY)}
+          >
+            <Ellipsis />
+          </button>
+        </div>
+        {expanded && kids.length > 0 && (
+          <div className={depth < 5 ? 'nested' : ''}>
+            {kids.filter((v) => !folder || v.folder).map((v) => tree(v, depth + 1))}
+          </div>
+        )}
+      </div>
+    )
+  }
+  function section(key: string, icon: ReactNode, body: ReactNode, action?: ReactNode) {
+    const closed = p.collapsed.includes(key)
+    return (
+      <section>
+        <div className="sec">
+          <button aria-expanded={!closed} onClick={() => toggle(key)}>
+            {icon}
+            {key}
+            {closed ? <ChevronRight /> : <ChevronDown />}
+          </button>
+          {action}
+        </div>
+        {!closed && body}
+      </section>
+    )
+  }
+  const tagAdd = (s: string) => {
+    if (n && s.trim()) {
+      patch(n.id, { tags: [...new Set([...n.tags, s.trim()])] })
+      type('')
+    }
+  }
+  const hit = (h: Hit) => {
+    go(h.id, h.block)
+    show('')
+  }
+  const colorStyle = {
+    '--accent': p.accent,
+    '--ink': themeColor(p.accent, dark),
+    '--width': p.width + 'px',
+  } as CSSProperties
+  return (
+    <div className={'app ' + (dark ? 'dark' : '')} style={colorStyle}>
+      {sidebar && (
+        <aside>
+          <header className="brand">
+            <svg viewBox="0 0 32 32" width="23" height="23">
+              <path fill="var(--ink)" d="M2 13 16 2l14 11v15a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z" />
+              <path fill="white" opacity=".7" d="m7 12 9 4 9-4v11l-9 4-9-4Z" />
+              <path fill="white" d="m16 16 9-4v11l-9 4Z" />
+            </svg>{' '}
+            My EHome
+            <button
+              className="new"
+              title="新增筆記 (Ctrl+N)"
+              aria-label="新增筆記"
+              onClick={() => add(folder?.id)}
+            >
+              <Plus />
+            </button>
+          </header>
+          <button className="search" onClick={() => open('搜尋')}>
+            <Search />
+            搜尋筆記<kbd>Ctrl K</kbd>
+          </button>
+          <nav>
+            <button className="wide" onClick={() => show('最近開啟')}>
+              <Clock3 />
+              最近開啟
+            </button>
+            {section(
+              '我的最愛',
+              <Star />,
+              live
+                .filter((x) => x.fav)
+                .map((x) => (
+                  <button className="wide favorite" key={x.id} onClick={() => go(x.id)}>
+                    <FileText />
+                    <span>{label(x)}</span>
+                  </button>
+                )),
+            )}
+            {section(
+              '筆記',
+              <NotebookPen />,
+              children('').map((x) => tree(x)),
+              <button title="新增資料夾" onClick={() => open('新增資料夾', '')}>
+                <FolderPlus />
+              </button>,
+            )}
+            {section(
+              '標籤',
+              <Tag />,
+              <div className="tags">
+                {tags.map((t) => (
+                  <button className="tag" key={t} onClick={() => show('#' + t)}>
+                    # {t}
+                  </button>
+                ))}
+              </div>,
+              n && (
+                <button title="編輯標籤" onClick={() => open('標籤')}>
+                  <Plus />
+                </button>
+              ),
+            )}
+            <section>
+              <div className="sec">
+                <button
+                  aria-label="垃圾桶"
+                  className={panel === '垃圾桶' ? 'active' : ''}
+                  onClick={() => show(panel === '垃圾桶' ? '' : '垃圾桶')}
+                >
+                  <Trash2 />
+                  垃圾桶{!!dead.length && <small>{dead.length}</small>}
+                </button>
+              </div>
+            </section>
+          </nav>
+          <footer>
+            <button className="wide" onClick={() => open('設定')}>
+              <Settings />
+              設定
+              <span className="sample" />
+            </button>
+          </footer>
+          <div
+            className="resizer"
+            onDoubleClick={() => prefs({ width: defaults.width })}
+            onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+            onPointerMove={(e) => {
+              if (e.currentTarget.hasPointerCapture(e.pointerId))
+                prefs({ width: Math.min(340, Math.max(184, e.clientX)) })
+            }}
+          />
+        </aside>
+      )}
+      {panel && panel !== '資訊' && (
+        <div className="listing">
+          <header>
+            <strong>{folder ? label(folder) : panel === 'all' ? '所有筆記' : panel}</strong>
+            {folder && (
+              <button title="在此新增筆記" onClick={() => add(folder.id)}>
+                <Plus />
+              </button>
+            )}
+            <button title="關閉列表" onClick={() => show('')}>
+              <X />
+            </button>
+          </header>
+          {panel === '垃圾桶' && <p>{p.retention ? '刪除後保留 30 天' : '永久保留'}</p>}
+          {!listing.length && <p>這裡尚無項目</p>}
+          {listing.map((x) =>
+            x.deletedAt ? (
+              <div className="deleted" key={x.id}>
+                <span>
+                  {label(x)}
+                  <small>{when(x.deletedAt)}</small>
+                </span>
+                <button title="還原" onClick={() => undoDelete(x)}>
+                  <ArchiveRestore />
+                </button>
+              </div>
+            ) : (
+              <button key={x.id} className={n === x ? 'active' : ''} onClick={() => go(x.id)}>
+                <strong>
+                  {x.pinned && <Pin />}
+                  {label(x)}
+                </strong>
+                <small>
+                  {x.folder
+                    ? '資料夾'
+                    : searchable(x)
+                        .slice(1)
+                        .map((l) => l.text)
+                        .join(' ')
+                        .trim() || '空白筆記'}
+                </small>
+              </button>
+            ),
+          )}
+        </div>
+      )}
+      <div className="work">
+        <header>
+          <button title="切換側邊欄" onClick={() => side(!sidebar)}>
+            <PanelLeft />
+          </button>
+          <button title="摘要列表" onClick={() => show(panel ? '' : n?.parent || 'all')}>
+            <List />
+          </button>
+          {!sidebar && (
+            <>
+              <button title="搜尋" onClick={() => open('搜尋')}>
+                <Search />
+              </button>
+              <button title="新增筆記" onClick={() => add()}>
+                <Plus />
+              </button>
+              <button title="設定" onClick={() => open('設定')}>
+                <Settings />
+              </button>
+            </>
+          )}
+          <div className="crumbs">
+            {n &&
+              path(n)
+                .slice(-3)
+                .map((x) => (
+                  <button key={x.id} onClick={() => go(x.id)}>
+                    {x !== n && <ChevronRight />}
+                    <span>{label(x)}</span>
+                  </button>
+                ))}
+          </div>
+          <small className="status">
+            {status === '已儲存' && <Check />}
+            {status}
+          </small>
+          {n && (
+            <>
+              <button
+                className={n.fav ? 'gold' : ''}
+                title={n.fav ? '取消最愛' : '加入最愛'}
+                onClick={() => patch(n.id, { fav: !n.fav })}
+              >
+                <Star />
+              </button>
+              <button title="筆記資訊" onClick={() => show(panel === '資訊' ? '' : '資訊')}>
+                <PanelRight />
+              </button>
+              <button title="筆記選單" onClick={(e) => context(n.id, e.clientX, e.clientY)}>
+                <Ellipsis />
+              </button>
+            </>
+          )}
+        </header>
+        {(warning || status === '寫入失敗') && (
+          <div className="alert">
+            {status === '寫入失敗' ? (
+              <>
+                寫入失敗，草稿仍在視窗中。
+                <button
+                  onClick={() => {
+                    warn('')
+                    flush().catch(() => {})
+                  }}
+                >
+                  重試儲存
+                </button>
+              </>
+            ) : (
+              <>
+                {warning}
+                <button onClick={() => warn('')}>
+                  <X />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {n ? (
+          <main key={n.id}>
+            <article>
+              <input
+                aria-label="筆記標題"
+                className="title"
+                placeholder="未命名筆記"
+                value={n.title}
+                onChange={(e) => patch(n.id, { title: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    let first = document.querySelector<HTMLElement>('.rich')
+                    if (!first) {
+                      patch(n.id, { blocks: [block(), ...n.blocks] })
+                      requestAnimationFrame(() =>
+                        document.querySelector<HTMLElement>('.rich')?.focus(),
+                      )
+                    } else first.focus()
+                  }
+                }}
+              />
+              <div className="meta">
+                {n.tags.map((t) => (
+                  <button className="tag" key={t} onClick={() => show('#' + t)}>
+                    # {t}
+                  </button>
+                ))}
+                <button onClick={() => open('標籤')}>
+                  <Tag />
+                  {n.tags.length ? '編輯標籤' : '加入標籤'}
+                </button>
+              </div>
+              <Editor
+                key={n.id}
+                note={n}
+                items={items}
+                hide={p.hideDone}
+                go={go}
+                update={(id, blocks) => patch(id, { blocks })}
+                busy={busy}
+              />
+              {children(n.id).map((x) => (
+                <button className="childPage" key={x.id} onClick={() => go(x.id)}>
+                  <FileText />
+                  {label(x)}
+                  <ChevronRight />
+                </button>
+              ))}
+            </article>
+          </main>
+        ) : (
+          <div className="empty">
+            <NotebookPen size={40} />
+            <h2>寫下第一篇筆記</h2>
+            <button className="primary" onClick={() => add(folder?.id)}>
+              <Plus />
+              新增筆記
+            </button>
+          </div>
+        )}
+      </div>
+      {panel === '資訊' && n && (
+        <div className="info">
+          <header>
+            <strong>筆記資訊</strong>
+            <button onClick={() => show('')}>
+              <X />
+            </button>
+          </header>
+          {[
+            ['建立', when(n.created)],
+            ['修改', when(n.updated)],
+            ['字數', n.blocks.reduce((s, b) => s + b.text.length, 0)],
+            ['區塊', n.blocks.length],
+            ['附件', n.blocks.filter((b) => b.asset).length],
+          ].map(([k, v]) => (
+            <p key={k}>
+              {k}
+              <b>{v}</b>
+            </p>
+          ))}
+          <button onClick={() => open('移動')}>
+            <ArrowRightLeft />
+            移動筆記
+          </button>
+        </div>
+      )}
+      {ctx && menu && (
+        <div className="float options" style={{ left: menu.x, top: menu.y }}>
+          <button onClick={() => add(ctx.id)}>
+            <FilePlus2 />
+            {ctx.folder ? '新增筆記' : '新增子頁面'}
+          </button>
+          {ctx.folder && (
+            <button onClick={() => open('新增資料夾', ctx.id)}>
+              <FolderPlus />
+              新增子資料夾
+            </button>
+          )}
+          <button onClick={() => open('重新命名', ctx.id)}>
+            <FileText />
+            重新命名
+          </button>
+          <button onClick={() => open('移動', ctx.id)}>
+            <ArrowRightLeft />
+            移動
+          </button>
+          {!ctx.folder && (
+            <button onClick={() => duplicate(ctx)}>
+              <Copy />
+              複製筆記
+            </button>
+          )}
+          <button
+            onClick={() => {
+              patch(ctx.id, { pinned: !ctx.pinned })
+              close()
+            }}
+          >
+            <Pin />
+            {ctx.pinned ? '取消置頂' : '置頂'}
+          </button>
+          {!ctx.folder && (
+            <button
+              onClick={() => {
+                prefs({ hideDone: !p.hideDone })
+                close()
+              }}
+            >
+              <Check />
+              {p.hideDone ? '顯示已完成' : '隱藏已完成'}
+            </button>
+          )}
+          <button className="danger" onClick={() => remove(ctx)}>
+            <Trash2 />
+            移至垃圾桶
+          </button>
+        </div>
+      )}
+      {dialog && (
+        <div
+          className="overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) close()
+          }}
+        >
+          <div className="dialog" role="dialog" aria-label={dialog}>
+            <header>
+              <strong>{dialog}</strong>
+              <button title="關閉" onClick={close}>
+                <X />
+              </button>
+            </header>
+            {dialog === '搜尋' && (
+              <>
+                <input
+                  placeholder="搜尋標題、內容、附件或標籤"
+                  autoFocus
+                  value={query}
+                  onChange={(e) => querySet(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && hits[0]) hit(hits[0])
+                  }}
+                />
+                <div className="results">
+                  {!hits.length && <p>找不到符合的筆記</p>}
+                  {hits
+                    .filter((h) => get(h.id) && (query || !h.block))
+                    .map((h) => (
+                      <button key={h.id + h.block} onClick={() => hit(h)}>
+                        <strong>{label(get(h.id)!)}</strong>
+                        <small>
+                          {h.block ? h.snippet : path(get(h.id)!).map(label).join(' / ')}
+                        </small>
+                      </button>
+                    ))}
+                </div>
+              </>
+            )}
+            {dialog === '設定' && (
+              <>
+                <h3>外觀</h3>
+                <div className="choices">
+                  {(
+                    [
+                      ['system', Monitor, '跟隨系統'],
+                      ['light', Sun, '淺色'],
+                      ['dark', Moon, '深色'],
+                    ] as const
+                  ).map(([mode, I, name]) => (
+                    <button
+                      className={p.mode === mode ? 'active' : ''}
+                      key={mode}
+                      onClick={() => prefs({ mode })}
+                    >
+                      <I />
+                      {name}
+                    </button>
+                  ))}
+                </div>
+                <h3>
+                  <Palette />
+                  主色調
+                </h3>
+                <div className="palette">
+                  {Object.entries(colors).map(([name, c]) => (
+                    <button
+                      key={c}
+                      title={name}
+                      aria-label={name}
+                      style={{ background: c }}
+                      className={p.accent === c ? 'chosen' : ''}
+                      onClick={() => prefs({ accent: c })}
+                    >
+                      {p.accent === c && <Check />}
+                    </button>
+                  ))}
+                  <label title="自訂主色">
+                    <input
+                      type="color"
+                      aria-label="自訂主色"
+                      value={p.accent}
+                      onChange={(e) => prefs({ accent: e.target.value })}
+                    />
+                    自訂
+                  </label>
+                </div>
+                <div className="setting">
+                  <span>
+                    {Object.keys(colors).find(
+                      (k) => colors[k as keyof typeof colors] === p.accent,
+                    ) || '自訂'}
+                    　{p.accent.toUpperCase()}
+                  </span>
+                  <button
+                    onClick={() =>
+                      prefs({ accent: defaults.accent, mode: defaults.mode, width: defaults.width })
+                    }
+                  >
+                    <RotateCcw />
+                    重設外觀
+                  </button>
+                </div>
+                <div className="setting">
+                  <span>垃圾桶保留時間</span>
+                  <select
+                    aria-label="垃圾桶保留時間"
+                    value={p.retention}
+                    onChange={(e) => prefs({ retention: e.target.value === '30' ? 30 : 0 })}
+                  >
+                    <option value="30">30 天</option>
+                    <option value="0">永久保留</option>
+                  </select>
+                </div>
+                <div className="setting">
+                  <span>本機儲存</span>
+                  <button onClick={() => busy(home.folder())}>
+                    <FolderOpen />
+                    開啟資料目錄
+                  </button>
+                </div>
+              </>
+            )}
+            {dialog === '移動' && target && (
+              <div className="results">
+                <button onClick={() => move(target, '')}>根目錄</button>
+                {live
+                  .filter((x) => canMove(items, target, x.id))
+                  .map((x) => (
+                    <button key={x.id} onClick={() => move(target, x.id)}>
+                      {x.folder ? <Folder /> : <FileText />}
+                      {path(x).map(label).join(' / ')}
+                    </button>
+                  ))}
+              </div>
+            )}
+            {dialog === '標籤' && n && (
+              <>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    tagAdd(input)
+                  }}
+                >
+                  <input
+                    placeholder="輸入標籤後按 Enter"
+                    autoFocus
+                    value={input}
+                    onChange={(e) => type(e.target.value)}
+                  />
+                  <button className="primary">加入</button>
+                </form>
+                <div className="tags">
+                  {tags.map((t) => (
+                    <button
+                      key={t}
+                      className={n.tags.includes(t) ? 'active' : ''}
+                      onClick={() =>
+                        n.tags.includes(t)
+                          ? patch(n.id, { tags: n.tags.filter((a) => a !== t) })
+                          : tagAdd(t)
+                      }
+                    >
+                      {n.tags.includes(t) && <Check />}
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+            {['新增資料夾', '重新命名'].includes(dialog) && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (dialog === '新增資料夾') add(subject, true)
+                  else if (target) {
+                    patch(target.id, { title: input.trim() })
+                    close()
+                  }
+                }}
+              >
+                <input
+                  placeholder="名稱"
+                  autoFocus
+                  onFocus={(e) => e.target.select()}
+                  value={input}
+                  onChange={(e) => type(e.target.value)}
+                />
+                <button disabled={!input.trim()} className="primary">
+                  確定
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+home
+  .load()
+  .then((initial) => root.render(<App initial={initial} />))
+  .catch(() =>
+    root.render(
+      <div className="empty">
+        無法讀取筆記。請檢查資料目錄及權限，原始檔案未被覆寫。
+        <button onClick={() => location.reload()}>重新讀取</button>
+      </div>,
+    ),
+  )
