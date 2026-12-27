@@ -240,6 +240,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   }
 
   const folder = get(panel)
+  const selectedTreeId = !panel || panel === '資訊' ? activeId : folder?.id
   const listing =
     panel === '最近開啟'
       ? p.recent.map(get).filter((x): x is Entry => !!x)
@@ -584,7 +585,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   function tree(x: Entry, depth = 0): ReactNode {
     const kids = children(x.id),
       expanded = !p.collapsed.includes(x.id),
-      active = x.folder ? panel === x.id : activeId === x.id
+      active = selectedTreeId === x.id
     return (
       <div key={x.id} className="branch">
         <div
@@ -626,7 +627,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           ) : (
             <span className="spacer" />
           )}
-          <button className="grow" title={label(x, privacyMode)} onClick={() => go(x.id)}>
+          <button className="grow" aria-current={active} title={label(x, privacyMode)} onClick={() => go(x.id)}>
             {x.folder ? <Folder className="folderIcon" /> : x.pageMeta?.icon && !(privacyMode && x.private) ? <span className="treeIcon">{x.pageMeta.icon}</span> : <FileText />}
             <span>{label(x, privacyMode)}</span>
             {x.private && <Shield className="tinyIcon" />}

@@ -294,6 +294,13 @@ footer,
 .node .grow:hover {
   background: none;
 }
+.node:has(> .grow:focus-visible) {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+.node > .grow:focus-visible {
+  outline: none;
+}
 .node.active svg,
 .node .grow .folderIcon {
   color: var(--ink);
