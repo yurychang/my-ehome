@@ -2405,3 +2405,11 @@ nav.fileDrop {
   justify-content: flex-end;
   gap: 8px;
 }
+
+.assetList {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  max-height: 140px;
+  overflow: auto;
+}

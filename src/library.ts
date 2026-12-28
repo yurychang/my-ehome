@@ -141,7 +141,10 @@ export class LibraryStore {
   recentSelfWrites = new Map<string, { hash: string; at: number }>()
   /** Test hook: simulate recovery point directory failure if set. */
   recoveryPointDirOverride?: string
+  /** 已從本機清理，待同步端一併清理。 */
   private purgedAssets = new Set<string>()
+  /** 失去主要使用處，但仍被復原點、草稿等暫時保留。啟動時重新檢查。 */
+  private purgeCandidates = new Set<string>()
 
   constructor(dir: string) {
     this.dir = dir
@@ -161,7 +164,11 @@ export class LibraryStore {
     rmSync(this.incomingDir(), { recursive: true, force: true })
     mkdirSync(this.incomingDir(), { recursive: true })
     const purgedFile = join(dir, '.local', 'purged-assets.json')
-    if (existsSync(purgedFile)) this.purgedAssets = new Set(JSON.parse(readFileSync(purgedFile, 'utf8')))
+    if (existsSync(purgedFile)) {
+      const saved = JSON.parse(readFileSync(purgedFile, 'utf8')) as { purged: string[]; candidates: string[] }
+      this.purgedAssets = new Set(saved.purged)
+      this.purgeCandidates = new Set(saved.candidates)
+    }
     this.db = this.openIndexDb()
   }
 
@@ -246,6 +253,15 @@ export class LibraryStore {
     return fullMeta
   }
 
+  loadDriveUploads(): Record<string, string> {
+    const file = join(this.dir, '.local', 'drive-uploads.json')
+    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
+  }
+
+  saveDriveUploads(sessions: Record<string, string>) {
+    atomic(join(this.dir, '.local', 'drive-uploads.json'), JSON.stringify(sessions))
+  }
+
   /** 將已校驗的暫存檔移入 assets/。 */
   adoptAsset(tmp: string, hash: string, meta: Partial<AssetMeta> = {}): AssetMeta {
     const file = this.asset(hash)
@@ -314,7 +330,7 @@ export class LibraryStore {
   // --- 原檔清理 ---
 
   /** 仍需要這些原檔的地方。歷史中已手動刪除的版本不算。 */
-  private referencedAssets(hashes: string[], items: Entry[]): Set<string> {
+  referencedAssets(hashes: string[], items: Entry[]): Set<string> {
     const found = new Set<string>()
     const scan = (text: string, except?: string[]) => {
       for (const h of hashes) if (!found.has(h) && !except?.includes(h) && text.includes(h)) found.add(h)
@@ -345,7 +361,11 @@ export class LibraryStore {
     if (!hashes.length) return
     const used = this.referencedAssets(hashes, items)
     for (const h of hashes) {
-      if (used.has(h)) continue
+      if (used.has(h)) {
+        this.purgeCandidates.add(h)
+        continue
+      }
+      this.purgeCandidates.delete(h)
       this.removeAssetFile(h)
       delete this.assetsMeta[h]
       this.purgedAssets.add(h)
@@ -362,7 +382,10 @@ export class LibraryStore {
   }
 
   private savePurgedAssets() {
-    atomic(join(this.dir, '.local', 'purged-assets.json'), JSON.stringify([...this.purgedAssets]))
+    atomic(
+      join(this.dir, '.local', 'purged-assets.json'),
+      JSON.stringify({ purged: [...this.purgedAssets], candidates: [...this.purgeCandidates] }),
+    )
   }
 
   /** 可從同步端清理的原檔。之後又被使用的會先排除。 */
@@ -498,6 +521,7 @@ export class LibraryStore {
     if (!existsSync(file) || lib.items.length !== items.length || needsMigration) {
       this.save(lib, { recordHistory: !needsMigration })
     }
+    this.sweepAssets([...this.purgeCandidates], lib.items)
     this.takePurgedAssets(lib.items)
     return lib
   }

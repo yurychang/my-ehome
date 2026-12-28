@@ -43,7 +43,9 @@ export type AssetMeta = {
 export type AssetHolder = { id: string; name: string }
 /** 原檔狀態。沒有列出的附件或檔案代表本機可直接開啟。 */
 export type AssetState = {
-  state: 'pending' | 'downloading' | 'uploading' | 'local_only' | 'elsewhere' | 'deleted'
+  state: 'pending' | 'downloading' | 'uploading' | 'local_only' | 'elsewhere' | 'deleted' | 'absent'
+  name: string
+  size?: number
   device?: string
 }
 export type TombstoneRecord = { id: string; deletedAt: number; purgedAt: number; revision: string }
@@ -1044,6 +1046,10 @@ export type SyncPreview = {
   assetsTotalBytes: number
   pendingDownloadAssets: number
   pendingDownloadBytes: number
+  /** 超過此同步方式單檔限制的本機原檔。 */
+  oversized: Array<{ name: string; size: number }>
+  /** 本機與此同步來源都沒有的原檔數量，例如尚未從舊的同步方式下載。 */
+  unavailable: number
 }
 
 export type SyncBlockDiff = {

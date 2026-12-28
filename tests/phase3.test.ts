@@ -1,7 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer, type Server } from 'node:http'
-import { createHash } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 
@@ -12,6 +10,7 @@ import { join, resolve } from 'node:path'
 import { CoreService } from '../src/core.ts'
 import { startCoreHttpServer } from '../src/http.ts'
 import { createSyncProvider, SyncProviderError, type SyncProvider } from '../src/sync-provider.ts'
+import { startMockGDriveServer, startMockGitHubServer } from './mock-servers.ts'
 import { parseZip } from '../src/zip.ts'
 import { block, entry, runsToHtml, uid, type Entry, type Library, type SyncConfig } from '../src/model.ts'
 
@@ -35,218 +34,6 @@ function makeNote(
     ...entry('', false, title),
     ...extra,
     blocks,
-  }
-}
-
-// ============================================================================
-// Mock GitHub REST API Server (verifies private repo default + Contents API)
-// ============================================================================
-async function startMockGitHubServer(): Promise<{
-  url: string
-  createdRepos: Array<{ name: string; private: boolean }>
-  files: Map<string, { contentB64: string; sha: string }>
-  close: () => Promise<void>
-}> {
-  const createdRepos: Array<{ name: string; private: boolean }> = []
-  const repos = new Map<string, { name: string; private: boolean }>()
-  const files = new Map<string, { contentB64: string; sha: string }>()
-
-  const server: Server = createServer(async (req, res) => {
-    const chunks: Buffer[] = []
-    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
-    const rawBody = Buffer.concat(chunks).toString('utf8')
-    const jsonBody = rawBody ? JSON.parse(rawBody) : null
-    const url = new URL(req.url || '/', 'http://127.0.0.1')
-    const method = req.method || 'GET'
-    const auth = req.headers.authorization || ''
-
-    const send = (status: number, data: unknown) => {
-      res.writeHead(status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(data))
-    }
-
-    if (auth !== 'Bearer gh_test_token') return send(401, { message: 'Bad credentials' })
-
-    if (method === 'POST' && url.pathname === '/user/repos') {
-      const rec = { name: String(jsonBody.name), private: Boolean(jsonBody.private) }
-      createdRepos.push(rec)
-      repos.set(rec.name, rec)
-      return send(201, rec)
-    }
-
-    const repoMatch = url.pathname.match(/^\/repos\/([^/]+)\/([^/]+)$/)
-    if (method === 'GET' && repoMatch) {
-      const repoName = decodeURIComponent(repoMatch[2])
-      const existing = repos.get(repoName)
-      if (!existing) return send(404, { message: 'Not Found' })
-      return send(200, existing)
-    }
-
-    const contentMatch = url.pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/)
-    if (contentMatch) {
-      const rel = contentMatch[3]
-      if (method === 'GET') {
-        const f = files.get(rel)
-        if (!f) return send(404, { message: 'Not Found' })
-        return send(200, { path: rel, sha: f.sha, content: f.contentB64, encoding: 'base64' })
-      }
-      if (method === 'PUT') {
-        const existing = files.get(rel)
-        if (existing && jsonBody.sha !== existing.sha) {
-          return send(409, { message: 'sha mismatch' })
-        }
-        const sha = createHash('sha256').update(String(jsonBody.content)).digest('hex')
-        files.set(rel, { contentB64: String(jsonBody.content), sha })
-        return send(200, { content: { path: rel, sha } })
-      }
-      if (method === 'DELETE') {
-        files.delete(rel)
-        return send(200, { commit: { sha: 'deleted' } })
-      }
-    }
-
-    return send(404, { message: 'Unknown route' })
-  })
-
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
-  const addr = server.address() as { port: number }
-  return {
-    url: `http://127.0.0.1:${addr.port}`,
-    createdRepos,
-    files,
-    close: () => new Promise<void>((r) => server.close(() => r())),
-  }
-}
-
-// ============================================================================
-// Mock Google Drive v3 REST API Server
-// ============================================================================
-async function startMockGDriveServer(): Promise<{
-  url: string
-  files: Map<string, { id: string; name: string; parents: string[]; mimeType: string; data: Buffer }>
-  close: () => Promise<void>
-}> {
-  const files = new Map<
-    string,
-    { id: string; name: string; parents: string[]; mimeType: string; data: Buffer }
-  >()
-  let seq = 1
-
-  const server: Server = createServer(async (req, res) => {
-    const chunks: Buffer[] = []
-    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
-    const rawBuf = Buffer.concat(chunks)
-    const url = new URL(req.url || '/', 'http://127.0.0.1')
-    const method = req.method || 'GET'
-
-    const sendJson = (status: number, data: unknown) => {
-      res.writeHead(status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(data))
-    }
-
-    if (req.headers.authorization !== 'Bearer gd_test_token') {
-      return sendJson(401, { error: 'unauthorized' })
-    }
-
-    // List files
-    if (method === 'GET' && url.pathname === '/drive/v3/files') {
-      const q = url.searchParams.get('q') || ''
-      const nameMatch = q.match(/name='([^']+)'/)
-      const parentMatch = q.match(/'([^']+)' in parents/)
-      const isFolder = q.includes('application/vnd.google-apps.folder')
-      const matched = [...files.values()].filter((f) => {
-        if (nameMatch && f.name !== nameMatch[1]) return false
-        if (parentMatch && !f.parents.includes(parentMatch[1])) return false
-        if (isFolder && f.mimeType !== 'application/vnd.google-apps.folder') return false
-        return true
-      })
-      return sendJson(200, { files: matched.map((f) => ({ id: f.id, name: f.name, version: '1' })) })
-    }
-
-    // Create folder metadata
-    if (method === 'POST' && url.pathname === '/drive/v3/files') {
-      const body = JSON.parse(rawBuf.toString('utf8'))
-      const id = `gd_${seq++}`
-      files.set(id, {
-        id,
-        name: body.name,
-        parents: body.parents || [],
-        mimeType: body.mimeType || 'application/octet-stream',
-        data: Buffer.alloc(0),
-      })
-      return sendJson(200, { id, name: body.name })
-    }
-
-    // Download or Delete by ID
-    const fileMatch = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/)
-    if (fileMatch) {
-      const id = decodeURIComponent(fileMatch[1])
-      if (method === 'GET') {
-        const f = files.get(id)
-        if (!f) return sendJson(404, { error: 'not found' })
-        res.writeHead(200, { 'content-type': f.mimeType })
-        res.end(f.data)
-        return
-      }
-      if (method === 'DELETE') {
-        files.delete(id)
-        return sendJson(204, {})
-      }
-    }
-
-    // Multipart upload (POST create / PATCH update)
-    const uploadMatch = url.pathname.match(/^\/upload\/drive\/v3\/files(?:\/([^/]+))?$/)
-    if (uploadMatch && (method === 'POST' || method === 'PATCH')) {
-      const ct = String(req.headers['content-type'] || '')
-      const bMatch = ct.match(/boundary=([^\s;]+)/)
-      const boundary = bMatch ? bMatch[1] : ''
-      const sep = Buffer.from(`--${boundary}`)
-      const parts: Buffer[] = []
-      let pos = 0
-      while (true) {
-        const idx = rawBuf.indexOf(sep, pos)
-        if (idx < 0) break
-        if (pos > 0) parts.push(rawBuf.subarray(pos, idx))
-        pos = idx + sep.length
-      }
-      const extractBody = (part: Buffer) => {
-        const hdrEnd = part.indexOf(Buffer.from('\r\n\r\n'))
-        if (hdrEnd < 0) return Buffer.alloc(0)
-        // strip trailing \r\n
-        let body = part.subarray(hdrEnd + 4)
-        if (body.length >= 2 && body[body.length - 2] === 13 && body[body.length - 1] === 10) {
-          body = body.subarray(0, body.length - 2)
-        }
-        return body
-      }
-      const meta = JSON.parse(extractBody(parts[0]).toString('utf8'))
-      const fileData = extractBody(parts[1])
-      const existingId = uploadMatch[1] ? decodeURIComponent(uploadMatch[1]) : null
-      if (existingId && files.has(existingId)) {
-        const prev = files.get(existingId)!
-        files.set(existingId, { ...prev, name: meta.name || prev.name, data: Buffer.from(fileData) })
-        return sendJson(200, { id: existingId, version: String(seq++) })
-      }
-      const id = `gd_${seq++}`
-      files.set(id, {
-        id,
-        name: meta.name,
-        parents: meta.parents || [],
-        mimeType: meta.mimeType || 'application/octet-stream',
-        data: Buffer.from(fileData),
-      })
-      return sendJson(200, { id, version: '1' })
-    }
-
-    return sendJson(404, { error: 'unknown route' })
-  })
-
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
-  const addr = server.address() as { port: number }
-  return {
-    url: `http://127.0.0.1:${addr.port}`,
-    files,
-    close: () => new Promise<void>((r) => server.close(() => r())),
   }
 }
 
@@ -577,12 +364,12 @@ test('A14 附件傳輸中斷重試與校驗、失敗不顯示已同步、按需�
       return new Proxy(real, {
         get(target, prop, receiver) {
           if (prop === 'writeAsset') {
-            return async (hash: string, data: Buffer, meta: any) => {
+            return async (hash: string, file: string, meta: any) => {
               if (failOnce) {
                 failOnce = false
                 throw new SyncProviderError('NETWORK_INTERRUPTED', '模擬附件傳輸中斷', true)
               }
-              return target.writeAsset(hash, data, meta)
+              return target.writeAsset(hash, file, meta)
             }
           }
           return Reflect.get(target, prop, receiver)
@@ -653,6 +440,7 @@ test('A14 附件傳輸中斷重試與校驗、失敗不顯示已同步、按需�
           throw new SyncProviderError('OFFLINE', '目前離線，無法下載待下載原檔', true)
         },
         async writeAsset() {},
+        async deleteAsset() {},
       }) as SyncProvider
 
     const pinnedBytes = coreB.store.readAssetBytes(pinnedAsset.hash)

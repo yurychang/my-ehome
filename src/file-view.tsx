@@ -39,7 +39,7 @@ export function FileIcon({ asset, className }: { asset: Asset; className?: strin
 }
 
 export const isMissing = (s?: AssetState) =>
-  Boolean(s && ['pending', 'downloading', 'elsewhere', 'deleted'].includes(s.state))
+  Boolean(s && ['pending', 'downloading', 'elsewhere', 'deleted', 'absent'].includes(s.state))
 
 /** 本機可開啟，但尚無雲端副本時的說明。 */
 export function CloudNote({ state }: { state?: AssetState }) {
@@ -59,6 +59,7 @@ export function MissingAsset({
 }) {
   const text = {
     deleted: '原檔已刪除',
+    absent: '原檔不在這台裝置',
     elsewhere: `原檔僅在「${state.device || '另一台裝置'}」`,
     downloading: '正在下載原檔…',
     pending: '待下載（離線缺少原檔）',

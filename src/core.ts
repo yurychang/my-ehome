@@ -162,6 +162,7 @@ export class CoreService {
   private externalIssues: ExternalIssue[]
   private externalWatcher: ExternalNoteWatcher
   private autoSyncTimer: NodeJS.Timeout | null = null
+  private uploadTimer: NodeJS.Timeout | null = null
   private libraryVersion = 1
 
   constructor(dir: string, opts?: { watchExternal?: boolean }) {
@@ -173,6 +174,7 @@ export class CoreService {
     this.idempotency = this.store.loadIdempotency()
     this.externalIssues = this.store.loadExternalIssues()
     this.syncEngine = new SyncEngine(this.store)
+    this.syncEngine.onUploaded = () => this.publishUploads()
     this.externalWatcher = new ExternalNoteWatcher(join(dir, 'notes'), () => {
       try {
         this.userCheckExternalChanges()
@@ -188,12 +190,24 @@ export class CoreService {
       clearTimeout(this.autoSyncTimer)
       this.autoSyncTimer = null
     }
+    this.syncEngine.close()
+    if (this.uploadTimer) clearTimeout(this.uploadTimer)
     this.externalWatcher.close()
     this.store.close()
   }
 
   private bumpVersion() {
     this.libraryVersion++
+  }
+
+  /** 大型原檔上傳完成後補同步一次。不受自動同步設定影響，因為上傳本身由先前的同步啟動。 */
+  private publishUploads() {
+    if (this.uploadTimer) clearTimeout(this.uploadTimer)
+    this.uploadTimer = setTimeout(() => {
+      this.uploadTimer = null
+      if (this.syncEngine.isSyncing) return this.publishUploads()
+      void this.userSyncRun().catch(() => {})
+    }, 300)
   }
 
   private scheduleAutoSync() {
@@ -643,7 +657,7 @@ export class CoreService {
     }
   }
 
-  async userSyncDownloadAsset(hash: string): Promise<{ ok: boolean; hash: string }> {
+  async userSyncDownloadAsset(hash: string): Promise<{ ok: boolean; hash: string; queued?: boolean }> {
     try {
       return await this.syncEngine.downloadAsset(hash)
     } catch (err) {

@@ -13,6 +13,7 @@ import {
   Cloud,
   CloudOff,
   GitMerge,
+  HardDrive,
   X,
 } from 'lucide-react'
 import type {
@@ -31,15 +32,10 @@ import type {
   SyncProviderKind,
   SyncStatus,
 } from './model'
+import { formatBytes } from './model'
 
 const when = (t: number) =>
   new Date(t).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' })
-
-const formatBytes = (bytes: number) => {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-}
 
 const providerNames: Record<SyncProviderKind, string> = {
   none: '關閉',
@@ -92,6 +88,9 @@ export function SyncTab({
 
   const [preview, setPreview] = useState<SyncPreview | null>(null)
   const [working, setWorking] = useState(false)
+  const localOnly = Object.values(status?.assetStates ?? {}).filter(
+    (a) => a.state === 'local_only' || a.state === 'uploading',
+  )
 
   useEffect(() => {
     if (!config) return
@@ -460,6 +459,23 @@ export function SyncTab({
         </div>
       )}
 
+      {localOnly.length > 0 && (
+        <div className="warnBox">
+          <HardDrive />
+          <div>
+            <strong>{localOnly.length} 個原檔僅在這台裝置，沒有雲端副本</strong>
+            <small>名稱與說明等資訊仍會同步。</small>
+            <ul className="assetList">
+              {localOnly.map((a, i) => (
+                <li key={i}>
+                  {a.name}（{formatBytes(a.size || 0)}）{a.state === 'uploading' && '— 背景上傳中'}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
       {provider !== 'none' && (
         <>
           <div className="setting">
@@ -476,7 +492,7 @@ export function SyncTab({
                 }
               }}
             >
-              <option value="full">完整下載（預設，離線皆可開）</option>
+              <option value="full">完整下載（預設，超過 100 MB 的原檔除外）</option>
               <option value="on_demand">按需下載（僅下載常駐項目原檔）</option>
             </select>
           </div>
@@ -502,6 +518,11 @@ export function SyncTab({
                 同步會傳輸筆記與私密原文及私密標記，不額外加密，且不保證提供者歷史已清除原文。Agent
                 憑證、授權與外觀設定不會同步。
               </small>
+              {provider === 'github' && (
+                <small>
+                  GitHub 單檔上限為 50 MB，超過的原檔只保留在本機。刪除檔案後，提交歷史仍會保留其內容。
+                </small>
+              )}
               <label className="permCheck" style={{ marginTop: 6 }}>
                 <input
                   type="checkbox"
@@ -546,6 +567,17 @@ export function SyncTab({
             遠端附件總容量: {formatBytes(preview.assetsTotalBytes)} · 待下載附件:{' '}
             {preview.pendingDownloadAssets} 個（{formatBytes(preview.pendingDownloadBytes)}）
           </small>
+          {preview.oversized.length > 0 && (
+            <small>
+              以下 {preview.oversized.length} 個原檔超過單檔限制，只會保留在這台裝置:{' '}
+              {preview.oversized.map((a) => `${a.name}（${formatBytes(a.size)}）`).join('、')}
+            </small>
+          )}
+          {preview.unavailable > 0 && (
+            <small>
+              有 {preview.unavailable} 個原檔不在這台裝置，也不在此同步來源。若仍存於目前的同步方式，請先下載再切換。
+            </small>
+          )}
           <div className="syncToolbar">
             <button
               className="primary"
@@ -582,7 +614,7 @@ export function SyncTab({
               <div className="conflictCard" key={c.id}>
                 <div>
                   <strong>
-                    {c.local?.title || c.remote?.title || '未命名筆記'} — {c.reason}
+                    {c.local?.title || c.remote?.title || '未命名項目'} — {c.reason}
                   </strong>
                   <small>
                     {c.localSource} vs {c.remoteSource} · {when(c.detectedAt)}

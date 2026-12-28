@@ -2,6 +2,8 @@ import { LibraryStore, type SyncBaseState } from './library.ts'
 import {
   USER_ACTOR,
   below,
+  entryAssets,
+  formatBytes,
   blockRuns,
   validParent,
   label,
@@ -10,7 +12,10 @@ import {
   runsToText,
   uid,
   type Actor,
+  type Asset,
+  type AssetHolder,
   type AssetMeta,
+  type AssetState,
   type Block,
   type Entry,
   type Library,
@@ -27,7 +32,9 @@ import {
   type SyncStatus,
   type TombstoneRecord,
 } from './model.ts'
+import { rmSync } from 'node:fs'
 import {
+  MANIFEST_VERSION,
   GoogleDriveSyncProvider,
   SyncProviderError,
   createSyncProvider,
@@ -39,6 +46,9 @@ import { GoogleOAuthError, googleClient, refreshGoogleToken, type GoogleTokens }
 
 export const PLAINTEXT_SYNC_WARNING =
   '同步會將筆記與私密原文及私密標記以明文傳送至您選定的外部儲存來源，不額外加密，且無法保證提供者的歷史版本已清除原文。Agent 憑證、授權與本機外觀設定不會同步。'
+
+/** 超過此大小的原檔改在背景傳輸，且只在需要時下載，避免一個大檔案擋住其他項目。 */
+export const LARGE_ASSET_BYTES = 100 * 1024 * 1024
 
 const SYNC_ACTOR: Actor = { type: 'user', id: 'sync', name: '同步合併' }
 
@@ -85,6 +95,9 @@ function entrySemanticKey(e: Entry | null): string {
     properties: e.properties || null,
     typedProperties: e.typedProperties || null,
     pageMeta: e.pageMeta || null,
+    file: e.file ? [e.file.hash, e.file.name] : null,
+    description: e.description || '',
+    purgedContent: [...(e.purgedContent || [])].sort(),
     blocks: e.blocks.map((b) => [b.id, blockSemanticKey(b)]),
   })
 }
@@ -229,6 +242,20 @@ export function threeWayMergeEntry(
   mergeField('archived', '封存狀態')
   mergeField('locked', '鎖定狀態')
   mergeField('private', '私密狀態')
+  mergeField('description', '說明')
+
+  const content = (e: Entry | null) => (e?.file ? `${e.file.hash} ${e.file.name}` : '')
+  if (content(local) !== content(remote)) {
+    if (base && content(local) === content(base)) merged.file = structuredClone(remote.file)
+    else if (!base || content(remote) !== content(base)) {
+      const show = (e: Entry) => (e.file ? `內容: ${e.file.name} (${formatBytes(e.file.size)})` : '內容: 無')
+      diffs.push({ blockId: 'meta:file', kind: 'meta', localText: show(local), remoteText: show(remote) })
+    }
+  }
+  const purged = new Set([...(local.purgedContent || []), ...(remote.purgedContent || [])])
+  if (merged.file) purged.delete(merged.file.hash)
+  if (purged.size) merged.purgedContent = [...purged]
+  else delete merged.purgedContent
 
   // Merge tags as union of additions minus removals from base
   if (base) {
@@ -368,7 +395,7 @@ export function threeWayMergeEntry(
     finalOrder.splice(insertAt, 0, id)
   }
 
-  merged.blocks = merged.folder
+  merged.blocks = merged.folder || merged.file
     ? []
     : normalize(finalOrder.map((id) => resolvedMap.get(id)!))
   merged.updated = Math.max(local.updated, remote.updated, Date.now())
@@ -434,6 +461,14 @@ export class SyncEngine {
   private syncing = false
   private lastError: string | null = null
   private failedItems: SyncFailedItem[] = []
+  /** 背景傳輸中的大型原檔。 */
+  private uploads = new Set<string>()
+  private downloads = new Map<string, Promise<void>>()
+  /** 更換或關閉同步方式時中止所有背景傳輸。 */
+  private transfers = new AbortController()
+  /** 背景上傳完成後需要再同步一次，讓其他裝置知道可以下載。 */
+  onUploaded?: () => void
+  largeAssetBytes = LARGE_ASSET_BYTES
   private gdriveAuth: GDriveAuth | null
   private gdriveRefresh: Promise<string> | null = null
   /** Google 端點，測試時可改指向模擬伺服器。 */
@@ -463,7 +498,182 @@ export class SyncEngine {
 
   private buildProvider(cfg: SyncConfig = this.config): SyncProvider | null {
     if (this.providerFactory) return this.providerFactory(cfg)
-    return createSyncProvider(cfg, this.gdriveAuth ? (rejected) => this.gdriveToken(rejected) : undefined)
+    return createSyncProvider(cfg, this.gdriveAuth ? (rejected) => this.gdriveToken(rejected) : undefined, {
+      get: (hash) => this.store.loadDriveUploads()[hash],
+      set: (hash, url) => {
+        const { [hash]: _old, ...rest } = this.store.loadDriveUploads()
+        this.store.saveDriveUploads(url ? { ...rest, [hash]: url } : rest)
+      },
+    })
+  }
+
+  private stopTransfers() {
+    this.transfers.abort(new Error('同步設定已變更'))
+    this.transfers = new AbortController()
+    this.uploads.clear()
+    this.downloads.clear()
+    this.store.saveDriveUploads({})
+  }
+
+  /** 結束程式前中止背景傳輸。續傳資訊保留到下次同步。 */
+  close() {
+    this.onUploaded = undefined
+    this.transfers.abort(new Error('核心已關閉'))
+  }
+
+  private isLarge(asset: Pick<Asset, 'hash' | 'size'>): boolean {
+    return (this.store.assetsMeta[asset.hash]?.size || asset.size || 0) > this.largeAssetBytes
+  }
+
+  private uploadInBackground(provider: SyncProvider, meta: AssetMeta) {
+    const { hash } = meta
+    if (this.uploads.has(hash)) return
+    this.uploads.add(hash)
+    const { signal } = this.transfers
+    void (async () => {
+      let done = false
+      try {
+        await provider.writeAsset(hash, this.store.asset(hash), meta, signal)
+        // 上傳期間已永久刪除時不留下無人使用的副本
+        if (this.store.hasAssetFile(hash)) done = true
+        else await provider.deleteAsset(hash)
+      } catch {
+        // 仍標示為僅在本機，下次同步會再嘗試
+      }
+      if (signal.aborted) return
+      this.uploads.delete(hash)
+      if (done) this.onUploaded?.()
+    })()
+  }
+
+  private async fetchAsset(provider: SyncProvider, hash: string, meta?: Partial<AssetMeta>): Promise<boolean> {
+    const tmp = this.store.incomingPath()
+    try {
+      if (!(await provider.readAsset(hash, tmp, this.transfers.signal))) return false
+      this.store.adoptAsset(tmp, hash, meta)
+      return true
+    } finally {
+      rmSync(tmp, { force: true })
+    }
+  }
+
+  private downloadInBackground(provider: SyncProvider, hash: string, meta?: AssetMeta) {
+    if (this.downloads.has(hash)) return
+    const { signal } = this.transfers
+    const job = this.fetchAsset(provider, hash, meta)
+      .then((ok) => {
+        if (!ok) throw new SyncProviderError('ASSET_NOT_FOUND', '遠端找不到附件原檔', true)
+      })
+      .catch((err) => {
+        if (signal.aborted) return
+        const reason = err instanceof Error ? err.message : String(err)
+        this.failedItems = [...this.failedItems, { kind: 'asset', id: hash, name: meta?.name, reason }]
+        this.lastError = `無法下載「${meta?.name || hash.slice(0, 12)}」: ${reason}`
+      })
+      .finally(() => {
+        if (!signal.aborted) this.downloads.delete(hash)
+      })
+    this.downloads.set(hash, job)
+  }
+
+  /** 遠端已知的原檔狀態，供重新啟動後判斷缺少的原檔在哪裡。 */
+  private rememberAssets(assetsMeta: Record<string, AssetMeta>): Record<string, AssetHolder | null> {
+    for (const [hash, meta] of Object.entries(assetsMeta)) this.store.assetsMeta[hash] = meta
+    return Object.fromEntries(Object.entries(assetsMeta).map(([hash, meta]) => [hash, meta.holder || null]))
+  }
+
+  /**
+   * 上傳遠端還沒有的原檔。無法上傳的記下持有裝置，資訊照常同步。
+   * 只有暫時性的失敗才列入 failed，等下次重試。
+   */
+  private async publishAssets(
+    provider: SyncProvider,
+    items: Entry[],
+    assetsMeta: Record<string, AssetMeta>,
+    failed: SyncFailedItem[],
+  ): Promise<{ changed: boolean; background: AssetMeta[] }> {
+    const me = this.store.device
+    const background: AssetMeta[] = []
+    const seen = new Set<string>()
+    let changed = false
+    for (const asset of items.flatMap((n) => this.publishedAssets(n))) {
+      const { hash } = asset
+      const known = assetsMeta[hash]
+      if (seen.has(hash) || (known && !known.holder) || !this.store.hasAssetFile(hash)) continue
+      seen.add(hash)
+      const { holder: _holder, ...rest } = known || this.store.getAssetMeta(hash)!
+      const meta: AssetMeta = { ...rest, name: known?.name || asset.name, mime: known?.mime || asset.mime }
+      const keepHere = () => {
+        if (known?.holder) return
+        assetsMeta[hash] = { ...meta, holder: me }
+        changed = true
+      }
+      if ((meta.size || 0) > provider.maxAssetBytes) {
+        keepHere()
+        continue
+      }
+      try {
+        if (!(await provider.hasAsset(hash))) {
+          if (this.isLarge(meta)) {
+            keepHere()
+            background.push(meta)
+            continue
+          }
+          await provider.writeAsset(hash, this.store.asset(hash), meta)
+        }
+        assetsMeta[hash] = meta
+        changed = true
+      } catch (err) {
+        if (err instanceof SyncProviderError && ['ASSET_TOO_LARGE', 'STORAGE_FULL'].includes(err.code)) keepHere()
+        else {
+          failed.push({
+            kind: 'asset',
+            id: hash,
+            name: asset.name,
+            reason: err instanceof Error ? err.message : String(err),
+          })
+        }
+      }
+    }
+    return { changed, background }
+  }
+
+  /** 項目目前引用的原檔。檔案另含歷史版本，其他裝置才能還原。 */
+  private publishedAssets(n: Entry): Asset[] {
+    if (!n.file) return entryAssets(n)
+    const old = this.store.loadRevisions(n.id).flatMap((r) => (r.snapshot.file ? [r.snapshot.file] : []))
+    return [n.file, ...old.filter((a) => !n.purgedContent?.includes(a.hash))]
+  }
+
+  /** 沒有列出的原檔可在本機直接開啟，且已同步或未啟用同步。 */
+  private assetState(asset: Asset): AssetState | undefined {
+    const { hash } = asset
+    const off = this.config.provider === 'none'
+    const known = this.baseState.remoteAssets
+    const holder = known?.[hash]
+    const mine = holder?.id === this.store.device.id
+    const info = { name: asset.name, size: asset.size }
+    if (this.store.hasAssetFile(hash)) {
+      if (off || !mine) return undefined
+      return { state: this.uploads.has(hash) ? 'uploading' : 'local_only', ...info }
+    }
+    if (this.downloads.has(hash)) return { state: 'downloading', ...info }
+    if (off) return { state: 'absent', ...info }
+    if (holder && !mine) return { state: 'elsewhere', device: holder.name, ...info }
+    return { state: known && (mine || !(hash in known)) ? 'deleted' : 'pending', ...info }
+  }
+
+  private computeAssetStates(items: Entry[]): Record<string, AssetState> {
+    const out: Record<string, AssetState> = {}
+    for (const n of items) {
+      if (n.deletedAt) continue
+      for (const asset of entryAssets(n)) {
+        if (out[asset.hash]) continue
+        const state = this.assetState(asset)
+        if (state) out[asset.hash] = state
+      }
+    }
+    return out
   }
 
   /** 取得有效的 Google 憑證，到期前一分鐘或遭拒時自動換發。 */
@@ -525,22 +735,6 @@ export class SyncEngine {
     return { auth: summarizeGDriveAuth(this.gdriveAuth), accountChanged }
   }
 
-  /**
-   * Computes missing local assets (important in `on_demand` mode).
-   */
-  computeMissingAssets(items: Entry[]): string[] {
-    const missing = new Set<string>()
-    for (const n of items) {
-      if (n.deletedAt) continue
-      for (const b of n.blocks) {
-        if (b.asset && !this.store.hasAssetFile(b.asset.hash)) {
-          missing.add(b.asset.hash)
-        }
-      }
-    }
-    return [...missing]
-  }
-
   computePendingChanges(items: Entry[]): number {
     if (this.config.provider === 'none') return 0
     let count = 0
@@ -558,7 +752,7 @@ export class SyncEngine {
   }
 
   getStatus(items: Entry[], libraryVersion = 0): SyncStatus {
-    const missingAssets = this.computeMissingAssets(items)
+    const assetStates = this.computeAssetStates(items)
     const pendingChanges = this.computePendingChanges(items)
     let state: SyncStatus['state'] = 'idle'
     if (this.config.provider === 'none') state = 'disabled'
@@ -576,8 +770,8 @@ export class SyncEngine {
       lastSyncedAt: this.baseState.lastSyncedAt,
       pendingChanges,
       conflictCount: this.conflicts.length,
-      missingAssets,
-      assetStates: {},
+      missingAssets: Object.keys(assetStates).filter((h) => !this.store.hasAssetFile(h)),
+      assetStates,
       failedItems: structuredClone(this.failedItems),
       lastError: this.lastError,
       plaintextAcknowledged: this.config.plaintextAcknowledged,
@@ -611,6 +805,7 @@ export class SyncEngine {
   }
 
   disconnect(): void {
+    this.stopTransfers()
     this.gdriveAuth = null
     this.store.saveGDriveAuth(null)
     this.config = {
@@ -699,7 +894,25 @@ export class SyncEngine {
       assetsTotalBytes,
       pendingDownloadAssets,
       pendingDownloadBytes,
+      oversized: this.oversizedAssets(localLib.items, provider.maxAssetBytes),
+      unavailable: new Set(
+        localLib.items
+          .flatMap((n) => entryAssets(n))
+          .map((a) => a.hash)
+          .filter((h) => !this.store.hasAssetFile(h) && !remoteAssets[h]),
+      ).size,
     }
+  }
+
+  private oversizedAssets(items: Entry[], limit: number): SyncPreview['oversized'] {
+    const found = new Map<string, { name: string; size: number }>()
+    for (const n of items) {
+      for (const a of entryAssets(n)) {
+        const size = this.store.getAssetMeta(a.hash)?.size || a.size || 0
+        if (size > limit && this.store.hasAssetFile(a.hash)) found.set(a.hash, { name: a.name, size })
+      }
+    }
+    return [...found.values()]
   }
 
   /**
@@ -748,6 +961,7 @@ export class SyncEngine {
     }
 
     // Save config & reset base state for fresh connection
+    this.stopTransfers()
     this.config = structuredClone({ ...cfg, paused: false })
     this.store.saveSyncConfig(this.config)
     this.baseState = { lastSyncedAt: null, baseEntries: {}, baseTombstones: {}, remoteEtag: null, pendingOpIds: [] }
@@ -770,29 +984,20 @@ export class SyncEngine {
     return { library: nextLib, recoveryPointId }
   }
 
-  private collectBlockAssets(blocks: Block[]): Block[] {
-    const out: Block[] = []
-    for (const b of blocks) {
-      if (b.asset) out.push(b)
-      if (b.columns) {
-        for (const col of b.columns) out.push(...this.collectBlockAssets(col))
-      }
-    }
-    return out
-  }
-
   private collectRequiredDownloadHashes(items: Entry[]): Set<string> {
-    const pinnedSet = new Set<string>()
+    const pinned = new Set<string>()
     for (const pid of this.config.pinnedOfflineIds) {
-      for (const id of below(items, pid)) pinnedSet.add(id)
+      for (const id of below(items, pid)) pinned.add(id)
+    }
+    // 常駐筆記嵌入的檔案也要能離線開啟
+    for (const n of items) {
+      if (pinned.has(n.id)) for (const b of n.blocks) if (b.type === 'embed' && b.target) pinned.add(b.target)
     }
     const need = new Set<string>()
     for (const n of items) {
       if (n.deletedAt) continue
-      const shouldDownload = this.config.downloadMode === 'full' || pinnedSet.has(n.id)
-      if (!shouldDownload) continue
-      for (const b of this.collectBlockAssets(n.blocks)) {
-        if (b.asset) need.add(b.asset.hash)
+      for (const asset of entryAssets(n)) {
+        if (pinned.has(n.id) || (this.config.downloadMode === 'full' && !this.isLarge(asset))) need.add(asset.hash)
       }
     }
     return need
@@ -805,20 +1010,14 @@ export class SyncEngine {
       const failed: SyncFailedItem[] = []
 
       // 1. Upload assets first (sync.md step 4)
-      const assetsMeta: Record<string, AssetMeta> = {}
-      for (const n of localLib.items) {
-        for (const b of this.collectBlockAssets(n.blocks)) {
-          if (!b.asset) continue
-          const meta = this.store.getAssetMeta(b.asset.hash)
-          const bytes = this.store.readAssetBytes(b.asset.hash)
-          if (bytes && meta) {
-            assetsMeta[b.asset.hash] = meta
-            if (!(await provider.hasAsset(b.asset.hash))) {
-              await provider.writeAsset(b.asset.hash, bytes, meta)
-            }
-          }
-        }
-      }
+      // 本機歷史仍會用到的遠端原檔繼續保留，其餘在清單寫入後刪除
+      const remoteAssets = oldRemote?.assetsMeta || {}
+      const used = this.store.referencedAssets(Object.keys(remoteAssets), localLib.items)
+      const assetsMeta: Record<string, AssetMeta> = Object.fromEntries(
+        Object.entries(remoteAssets).filter(([hash]) => used.has(hash)),
+      )
+      const { background } = await this.publishAssets(provider, localLib.items, assetsMeta, failed)
+      if (failed.length) throw new SyncProviderError('ASSET_UPLOAD_FAILED', failed[0].reason, true)
 
       // 2. Upload history & notes
       const noteSummaries: Record<string, RemoteNoteSummary> = {}
@@ -846,7 +1045,7 @@ export class SyncEngine {
 
       // 3. Commit manifest last
       const nextManifest: RemoteManifest = {
-        schemaVersion: 1,
+        schemaVersion: MANIFEST_VERSION,
         rootId: this.store.rootId,
         updatedAt: Date.now(),
         sharedPrefs: { retention: localLib.prefs.retention },
@@ -858,8 +1057,12 @@ export class SyncEngine {
         opIds: [uid()],
       }
       const { etag: newEtag } = await provider.writeManifest(nextManifest, etag)
+      for (const hash of Object.keys(remoteAssets)) {
+        if (!assetsMeta[hash]) await provider.deleteAsset(hash).catch(() => {})
+      }
 
       this.baseState = {
+        remoteAssets: this.rememberAssets(assetsMeta),
         lastSyncedAt: Date.now(),
         baseEntries: Object.fromEntries(localLib.items.map((n) => [n.id, structuredClone(n)])),
         baseTombstones: structuredClone(this.store.tombstones),
@@ -869,6 +1072,7 @@ export class SyncEngine {
       this.store.saveSyncBase(this.baseState)
       this.failedItems = failed
       this.lastError = null
+      for (const meta of background) this.uploadInBackground(provider, meta)
       return localLib
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err)
@@ -911,11 +1115,12 @@ export class SyncEngine {
 
       // Download required assets per full/on_demand mode
       const needHashes = this.collectRequiredDownloadHashes(remoteEntries)
+      const largeDownloads: AssetMeta[] = []
       for (const hash of needHashes) {
-        if (!this.store.hasAssetFile(hash)) {
-          const bytes = await provider.readAsset(hash)
-          if (bytes) this.store.writeVerifiedAsset(hash, bytes, manifest?.assetsMeta?.[hash])
-        }
+        const meta = manifest?.assetsMeta?.[hash]
+        if (this.store.hasAssetFile(hash) || !meta || meta.holder) continue
+        if (this.isLarge(meta)) largeDownloads.push(meta)
+        else await this.fetchAsset(provider, hash, meta)
       }
 
       // Preserve LOCAL device prefs (A15!), only apply remote shared retention
@@ -932,6 +1137,7 @@ export class SyncEngine {
       saveLibrary(nextLib, '同步: 以遠端覆蓋本機')
 
       this.baseState = {
+        remoteAssets: this.rememberAssets(manifest?.assetsMeta || {}),
         lastSyncedAt: Date.now(),
         baseEntries: Object.fromEntries(nextLib.items.map((n) => [n.id, structuredClone(n)])),
         baseTombstones: structuredClone(this.store.tombstones),
@@ -941,6 +1147,7 @@ export class SyncEngine {
       this.store.saveSyncBase(this.baseState)
       this.lastError = null
       this.failedItems = []
+      for (const meta of largeDownloads) this.downloadInBackground(provider, meta.hash, meta)
       return nextLib
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err)
@@ -1077,6 +1284,7 @@ export class SyncEngine {
         const notesToPush: Entry[] = []
         const notesToDeleteRemote: string[] = []
         let localChanged = false
+        let historyComplete = true
 
         for (const id of allNoteIds) {
           const baseEntry = baseMap[id] || null
@@ -1188,6 +1396,7 @@ export class SyncEngine {
               }
             } catch {
               // Non-fatal for note body, will retry next cycle
+              historyComplete = false
             }
           }
 
@@ -1215,55 +1424,27 @@ export class SyncEngine {
         const remoteAssetsMeta: Record<string, AssetMeta> = {
           ...(remoteManifest?.assetsMeta || {}),
         }
-        for (const n of notesToPush) {
-          for (const b of this.collectBlockAssets(n.blocks)) {
-            if (!b.asset) continue
-            const hash = b.asset.hash
-            const meta = this.store.getAssetMeta(hash) || {
-              hash,
-              name: b.asset.name,
-              mime: b.asset.mime,
-              size: b.asset.size ?? 0,
-            }
-            const localBytes = this.store.readAssetBytes(hash)
-            if (!localBytes) continue
-            try {
-              if (!(await provider.hasAsset(hash))) {
-                await provider.writeAsset(hash, localBytes, meta)
-              }
-              remoteAssetsMeta[hash] = { ...meta, size: localBytes.length }
-            } catch (err) {
-              failed.push({
-                kind: 'asset',
-                id: hash,
-                name: b.asset.name,
-                reason: err instanceof Error ? err.message : String(err),
-              })
-            }
-          }
-        }
+        const published = await this.publishAssets(provider, nextItems, remoteAssetsMeta, failed)
 
         // 2. Download required remote assets per full / on_demand + pinnedOfflineIds policy (A14)
-        const needDownload = this.collectRequiredDownloadHashes(nextItems)
-        for (const hash of needDownload) {
-          if (this.store.hasAssetFile(hash)) continue
+        const largeDownloads: AssetMeta[] = []
+        for (const hash of this.collectRequiredDownloadHashes(nextItems)) {
+          const meta = remoteAssetsMeta[hash]
+          // 清單沒有的原檔已被刪除，只在其他裝置的則無從下載，兩者都不算同步失敗
+          if (this.store.hasAssetFile(hash) || !meta || meta.holder) continue
+          if (this.isLarge(meta)) {
+            largeDownloads.push(meta)
+            continue
+          }
           try {
-            const bytes = await provider.readAsset(hash)
-            if (bytes) {
-              this.store.writeVerifiedAsset(hash, bytes, remoteAssetsMeta[hash])
-            } else {
-              failed.push({
-                kind: 'asset',
-                id: hash,
-                name: remoteAssetsMeta[hash]?.name,
-                reason: '遠端找不到附件原檔',
-              })
+            if (!(await this.fetchAsset(provider, hash, meta))) {
+              failed.push({ kind: 'asset', id: hash, name: meta.name, reason: '遠端找不到附件原檔' })
             }
           } catch (err) {
             failed.push({
               kind: 'asset',
               id: hash,
-              name: remoteAssetsMeta[hash]?.name,
+              name: meta.name,
               reason: err instanceof Error ? err.message : String(err),
             })
           }
@@ -1273,7 +1454,7 @@ export class SyncEngine {
         const failedAssetHashes = new Set(failed.filter((f) => f.kind === 'asset').map((f) => f.id))
         const pushedIds = new Set<string>()
         for (const n of notesToPush) {
-          const blockedByAsset = n.blocks.some((b) => b.asset && failedAssetHashes.has(b.asset.hash))
+          const blockedByAsset = entryAssets(n).some((a) => failedAssetHashes.has(a.hash) && !remoteAssetsMeta[a.hash])
           if (blockedByAsset) {
             // Revert base entry so next sync retries pushing this note
             if (baseMap[n.id]) nextBaseEntries[n.id] = baseMap[n.id]
@@ -1301,6 +1482,16 @@ export class SyncEngine {
           } catch {}
         }
 
+        // 資料不完整時無法確定原檔是否仍被使用，留待下次清理
+        const conflictText = JSON.stringify([...conflictByNoteId.values()])
+        const purged =
+          failed.length || !historyComplete
+            ? []
+            : this.store.takePurgedAssets(nextItems).filter((h) => !conflictText.includes(h))
+        const manifestPurge = purged.filter((h) => remoteAssetsMeta[h])
+        for (const h of manifestPurge) delete remoteAssetsMeta[h]
+        for (const h of purged) delete this.store.assetsMeta[h]
+
         // 4. Commit updated remote manifest LAST (only if something needs to be published)
         const nextRemoteNotes: Record<string, RemoteNoteSummary> = { ...remoteSummaries }
         for (const n of notesToPush) {
@@ -1324,15 +1515,17 @@ export class SyncEngine {
           pushedIds.size > 0 ||
           notesToDeleteRemote.length > 0 ||
           Object.keys(mergedTombstones).length !== Object.keys(remoteManifest.tombstones || {}).length ||
-          Object.keys(remoteAssetsMeta).length !== Object.keys(remoteManifest.assetsMeta || {}).length ||
+          published.changed ||
+          manifestPurge.length > 0 ||
           this.store.templates.length !== (remoteManifest.templates?.length || 0) ||
           this.store.templates.some(t => remoteTemplateTimes.get(t.id) !== t.updatedAt) ||
           this.store.savedSearches.length !== (remoteManifest.savedSearches?.length || 0)
 
         let finalEtag = remoteEtag
+        let committed = true
         if (shouldWriteManifest) {
           const nextManifest: RemoteManifest = {
-            schemaVersion: 1,
+            schemaVersion: MANIFEST_VERSION,
             rootId: remoteManifest?.rootId || this.store.rootId,
             updatedAt: Date.now(),
             sharedPrefs: { retention: currentLib.prefs.retention },
@@ -1351,6 +1544,7 @@ export class SyncEngine {
               // Concurrent remote write detected -> re-read and merge!
               continue
             }
+            committed = false
             failed.push({
               kind: 'manifest',
               id: 'sync-manifest.json',
@@ -1358,6 +1552,21 @@ export class SyncEngine {
             })
           }
         }
+
+        if (committed) {
+          // 清單已不再列出後才刪除，其他裝置不會讀到中途狀態。失敗的下次再試
+          const cleaned: string[] = []
+          for (const h of purged) {
+            try {
+              await provider.deleteAsset(h)
+              cleaned.push(h)
+            } catch {}
+          }
+          this.store.clearPurgedAssets(cleaned)
+          for (const meta of published.background) this.uploadInBackground(provider, meta)
+        }
+        for (const meta of largeDownloads) this.downloadInBackground(provider, meta.hash, meta)
+        const remoteAssets = committed ? this.rememberAssets(remoteAssetsMeta) : this.baseState.remoteAssets
 
         // Persist updated local library (preserving local device prefs!)
         if (localChanged) {
@@ -1387,6 +1596,7 @@ export class SyncEngine {
           this.lastError = `部分項目同步失敗 (${failed.length} 項): ${failed[0].reason}`
           this.baseState = {
             ...this.baseState,
+            remoteAssets,
             baseEntries: nextBaseEntries,
             baseTombstones: structuredClone(mergedTombstones),
             remoteEtag: finalEtag,
@@ -1396,6 +1606,7 @@ export class SyncEngine {
           this.lastError = null
           this.baseState = {
             lastSyncedAt: Date.now(),
+            remoteAssets,
             baseEntries: nextBaseEntries,
             baseTombstones: structuredClone(mergedTombstones),
             remoteEtag: finalEtag,
@@ -1507,17 +1718,25 @@ export class SyncEngine {
   /**
    * On-demand asset download with SHA-256 verification (A14).
    */
-  async downloadAsset(hash: string): Promise<{ ok: boolean; hash: string }> {
+  async downloadAsset(hash: string): Promise<{ ok: boolean; hash: string; queued?: boolean }> {
     if (this.store.hasAssetFile(hash)) return { ok: true, hash }
     const provider = this.buildProvider()
     if (!provider) {
       throw new SyncProviderError('SYNC_DISABLED', '尚未啟用同步，無法下載遠端附件', false)
     }
-    const bytes = await provider.readAsset(hash)
-    if (!bytes) {
+    const holder = this.baseState.remoteAssets?.[hash]
+    if (holder && holder.id !== this.store.device.id) {
+      throw new SyncProviderError('ASSET_ELSEWHERE', `原檔僅在「${holder.name}」`, false)
+    }
+    const meta = this.store.getAssetMeta(hash)
+    if (this.isLarge({ hash })) {
+      this.failedItems = this.failedItems.filter((f) => f.id !== hash)
+      this.downloadInBackground(provider, hash, meta)
+      return { ok: true, hash, queued: true }
+    }
+    if (!(await this.fetchAsset(provider, hash, meta))) {
       throw new SyncProviderError('ASSET_NOT_FOUND', '遠端找不到此附件，可能尚未上傳或已移除', false)
     }
-    this.store.writeVerifiedAsset(hash, bytes, this.store.getAssetMeta(hash))
     return { ok: true, hash }
   }
 }
