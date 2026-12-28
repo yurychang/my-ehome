@@ -633,6 +633,21 @@ export class LibraryStore {
     if (existsSync(file)) unlinkSync(file)
   }
 
+  // 快速記事上次儲存的目標資料夾（僅本機，不同步）
+  loadQuickFolder(): string {
+    const file = join(this.dir, '.local', 'quick-folder.json')
+    if (!existsSync(file)) return ''
+    try {
+      return String(JSON.parse(readFileSync(file, 'utf8')))
+    } catch {
+      return ''
+    }
+  }
+
+  saveQuickFolder(folderId: string) {
+    atomic(join(this.dir, '.local', 'quick-folder.json'), JSON.stringify(folderId))
+  }
+
   // --- Phase 3: Recovery Points (local only, required before one-way overwrite) ---
   private recoveryRootDir() {
     return this.recoveryPointDirOverride || join(this.dir, '.local', 'recovery-points')

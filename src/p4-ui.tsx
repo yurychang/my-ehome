@@ -361,7 +361,8 @@ export function QuickNotePane({
             clearTimeout(saveTimer.current)
             await home.quickDraftClear()
             unsaved.current = null
-            setDraft(EMPTY_DRAFT)
+            const blank = await home.quickDraftLoad()
+            setDraft(blank ?? EMPTY_DRAFT)
           }}
         >
           清空草稿

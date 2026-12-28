@@ -912,7 +912,16 @@ export class CoreService {
   }
 
   userQuickDraftLoad(): QuickNoteDraft | null {
-    return this.store.loadQuickDraft()
+    const draft = this.store.loadQuickDraft()
+    if (draft) return { ...draft, folderId: this.liveFolderId(draft.folderId) }
+    const folderId = this.liveFolderId(this.store.loadQuickFolder())
+    if (!folderId) return null
+    return { text: '', title: '', folderId, tags: [], mode: 'new', targetNoteId: '', assets: [], updatedAt: 0 }
+  }
+
+  /** 資料夾已刪除或不存在時退回根目錄 */
+  private liveFolderId(id: string): string {
+    return this.lib.items.some((x) => x.id === id && x.folder && !x.deletedAt) ? id : ''
   }
 
   userQuickDraftSave(draft: QuickNoteDraft): void {
@@ -960,6 +969,7 @@ export class CoreService {
       prefs: { ...this.lib.prefs, current: targetEntry.id },
     }
     this.store.save(nextLib, { actor: USER_ACTOR, summary: '快速記事儲存' })
+    if (draft.mode !== 'append') this.store.saveQuickFolder(draft.folderId || '')
     this.store.clearQuickDraft()
     this.lib = structuredClone(nextLib)
     this.bumpVersion()

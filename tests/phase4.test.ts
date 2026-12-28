@@ -71,7 +71,10 @@ test('A18 快速記事意外關閉保留草稿，支援新建與追加至既有�
     const res1 = core.userQuickCommit(restoredDraft)
     assert.equal(res1.entry.parent, folder.id)
     assert.equal(res1.entry.blocks.some((b) => b.type === 'audio' && b.asset?.hash === audioAsset.hash), true)
-    assert.equal(core.userQuickDraftLoad(), null, '提交後應清除草稿')
+    const blank = core.userQuickDraftLoad()
+    assert.equal(blank?.text, '', '提交後應清除草稿')
+    assert.equal(blank?.assets.length, 0)
+    assert.equal(blank?.folderId, folder.id, '下一則快速記事預設沿用上次的資料夾')
 
     // Commit in append mode -> appends blocks & merges tags onto target note
     const res2 = core.userQuickCommit({
@@ -86,6 +89,16 @@ test('A18 快速記事意外關閉保留草稿，支援新建與追加至既有�
     assert.equal(res2.entry.id, target.id)
     assert.equal(res2.entry.blocks.some((b) => b.text === '追加的晚間行程'), true)
     assert.equal(res2.entry.tags.includes('夜景'), true)
+
+    // 追加模式不改變記住的資料夾，重開後仍保留
+    core.close()
+    core = new CoreService(dir, { watchExternal: false })
+    assert.equal(core.userQuickDraftLoad()?.folderId, folder.id)
+
+    // 記住的資料夾移入垃圾桶後退回根目錄
+    const lib = core.userLoad()
+    core.userSave({ ...lib, items: trash(lib.items, folder.id) })
+    assert.equal(core.userQuickDraftLoad(), null)
   } finally {
     core.close()
     rmSync(dir, { recursive: true, force: true })
