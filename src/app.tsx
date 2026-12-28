@@ -168,7 +168,7 @@ function NoteTabs({
   openTabs: string[]
   activeId: string
   go: (id: string) => void
-  onClose: (ids: string[], active: string) => void
+  onClose?: (ids: string[], active: string) => void
   get: (id: string) => Entry | undefined
   path: (note: Entry) => Entry[]
   noteDrag: (note: Entry) => React.HTMLAttributes<HTMLButtonElement>
@@ -225,7 +225,7 @@ function NoteTabs({
                   : ''}
                 {label(tabNote, privacyMode)}
               </button>
-              {openTabs.length > 1 && (
+              {onClose && (
                 <button
                   className="tabClose"
                   title="關閉分頁"
@@ -876,6 +876,13 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     prefs({ splitNoteId: id, splitTabs: splitTabs.includes(id) ? splitTabs : [...splitTabs, id].slice(-8) })
   }
 
+  function closeMainTab(ids: string[], current: string) {
+    // 主區關掉最後一個分頁時，由分割區接手，不留下空白的左半邊。
+    if (!current && splitNote)
+      prefs({ openTabs: splitTabs, current: splitNote.id, splitTabs: [], splitNoteId: '' })
+    else prefs({ openTabs: ids, current })
+  }
+
   function paneTarget(pane: 'main' | 'split') {
     if (!splitNote) return {}
     // 檔案拖到筆記內文代表嵌入，交由編輯器處理
@@ -1325,7 +1332,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 openTabs={standaloneNoteId ? [activeId] : openTabs}
                 activeId={activeId}
                 go={go}
-                onClose={(ids, current) => prefs({ openTabs: ids, current })}
+                onClose={standaloneNoteId ? undefined : closeMainTab}
               />
             ) : (
               <div className="crumbs">
@@ -1658,7 +1665,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         ) : (
           <div className="empty">
             <NotebookPen size={40} />
-            <h2>寫下第一篇筆記</h2>
+            <h2>{live.some((x) => !x.folder) ? '沒有開啟的筆記' : '寫下第一篇筆記'}</h2>
             <button className="primary" onClick={() => add(folder?.id)}>
               <Plus />
               新增筆記

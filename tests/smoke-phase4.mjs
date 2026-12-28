@@ -145,10 +145,17 @@ try {
   await w.locator('.tabChip.active .tabClose').click()
   assert.equal(await w.locator('.title').inputValue(), '分頁測試')
   // 關到只剩一個分頁時，分頁列仍要顯示目前筆記。
-  while (await w.locator('.tabClose').count()) await w.locator('.tabChip:not(.active) .tabClose').first().click()
+  while ((await w.locator('.tabChip').count()) > 1) await w.locator('.tabChip:not(.active) .tabClose').first().click()
   assert.equal(await w.locator('.tabChip').count(), 1)
   await w.locator('.tabChip.active', { hasText: '分頁測試' }).waitFor()
   await clip('p4-single-tab')
+  // 最後一個分頁也能關閉，之後可重新開啟筆記。
+  await w.locator('.tabClose').click()
+  await w.locator('.work > .empty').waitFor()
+  assert.equal(await w.locator('.tabChip').count(), 0)
+  await clip('p4-no-tab')
+  await w.locator('nav .grow[title="分頁測試"]').click()
+  await w.locator('.tabChip.active', { hasText: '分頁測試' }).waitFor()
 
   // 不需先建立一篇來源筆記即可新增範本。修改後仍是同一份範本。
   await w.locator('button[title="新增範本"]').click()
@@ -186,6 +193,22 @@ try {
   await secondary.locator('.tabChip.active .tabClose').click()
   assert.equal(await w.locator('.splitPane .title').inputValue(), '快速草稿筆記')
   assert.equal(await w.locator('main .title').inputValue(), '讀書筆記')
+
+  // 分割區關掉最後一個分頁即結束分割。
+  while ((await secondary.locator('.tabChip').count()) > 1) await secondary.locator('.tabChip:not(.active) .tabClose').first().click()
+  await secondary.locator('.tabClose').click()
+  await w.locator('.splitPane').waitFor({ state: 'detached' })
+  assert.equal(await w.locator('main .title').inputValue(), '讀書筆記')
+
+  // 主區關掉最後一個分頁時，分割區的筆記接手。
+  await w.locator('button[title*="左右分割"]').click()
+  const splitTitle = await w.locator('.splitPane .title').inputValue()
+  const primary = w.locator('.mainPaneHead')
+  while ((await primary.locator('.tabChip').count()) > 1) await primary.locator('.tabChip:not(.active) .tabClose').first().click()
+  await primary.locator('.tabClose').click()
+  await w.locator('.splitPane').waitFor({ state: 'detached' })
+  assert.equal(await w.locator('main .title').inputValue(), splitTitle)
+  assert.equal(await w.locator('.tabChip').count(), 1)
 
   await shutdown()
   console.log('Phase 4 桌面 UI、快速記事草稿保留、頁面封面圖示、左右分割同步嵌入與獨立副本、複合搜尋驗證全部通過')
