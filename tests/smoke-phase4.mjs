@@ -186,7 +186,10 @@ try {
   assert.equal(await w.locator('main .title').inputValue(), '讀書筆記')
   await w.locator('nav .grow[title="快速草稿筆記"]').dragTo(w.locator('.splitPane'), { force: true, timeout: 15000 })
   await secondary.locator('.tabChip.active', { hasText: '快速草稿筆記' }).waitFor()
-  await secondary.locator('.tabLabel', { hasText: '分頁測試' }).click()
+  // 視窗較窄時只顯示部分分頁，其餘用箭頭切換。
+  const hiddenTab = secondary.locator('.tabLabel', { hasText: '分頁測試' })
+  for (let i = 0; i < 8 && !(await hiddenTab.count()); i++) await secondary.locator('button[title="上一個分割分頁"]').click()
+  await hiddenTab.click()
   await secondary.locator('.tabChip.active', { hasText: '分頁測試' }).waitFor()
   await w.waitForTimeout(1050)
   await clip('p4-tabs')
@@ -195,17 +198,17 @@ try {
   assert.equal(await w.locator('main .title').inputValue(), '讀書筆記')
 
   // 分割區關掉最後一個分頁即結束分割。
-  while ((await secondary.locator('.tabChip').count()) > 1) await secondary.locator('.tabChip:not(.active) .tabClose').first().click()
-  await secondary.locator('.tabClose').click()
+  const closeAll = async (pane) => {
+    for (let i = 0; i < 8 && (await w.locator('.splitPane').count()); i++) await pane.locator('.tabChip.active .tabClose').click()
+  }
+  await closeAll(secondary)
   await w.locator('.splitPane').waitFor({ state: 'detached' })
   assert.equal(await w.locator('main .title').inputValue(), '讀書筆記')
 
   // 主區關掉最後一個分頁時，分割區的筆記接手。
   await w.locator('button[title*="左右分割"]').click()
   const splitTitle = await w.locator('.splitPane .title').inputValue()
-  const primary = w.locator('.mainPaneHead')
-  while ((await primary.locator('.tabChip').count()) > 1) await primary.locator('.tabChip:not(.active) .tabClose').first().click()
-  await primary.locator('.tabClose').click()
+  await closeAll(w.locator('.mainPaneHead'))
   await w.locator('.splitPane').waitFor({ state: 'detached' })
   assert.equal(await w.locator('main .title').inputValue(), splitTitle)
   assert.equal(await w.locator('.tabChip').count(), 1)

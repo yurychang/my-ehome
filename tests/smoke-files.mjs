@@ -161,7 +161,8 @@ try {
   // 從樹拖進筆記 = 嵌入
   await node('東北角散步').click()
   await w.waitForSelector('.rich')
-  await node('機票.pdf').dragTo(w.locator('main .addBlock'))
+  // 隱藏視窗中有 PDF 預覽時，每次拖曳會多等數秒
+  await node('機票.pdf').dragTo(w.locator('main .addBlock'), { timeout: 20000 })
   await w.waitForSelector('.embedCard iframe')
   await until(() => items().some((n) => n.blocks.some((b) => b.type === 'embed' && b.targetFile)), '嵌入存檔')
   await w.waitForTimeout(1200)
@@ -169,7 +170,7 @@ try {
 
   // 分割檢視中仍可嵌入
   await w.locator('button[title="左右分割檢視"]').click()
-  await node('海岸.png').dragTo(w.locator('main .addBlock'))
+  await node('海岸.png').dragTo(w.locator('main .addBlock'), { timeout: 20000 })
   await w.waitForSelector('main .embedCard img')
   await w.locator('button[title="關閉分割視窗"]').click()
 
