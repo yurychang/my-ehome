@@ -1,167 +1,355 @@
-import { deflateRawSync, inflateRawSync } from 'node:zlib'
+import { closeSync, createReadStream, fstatSync, openSync, readSync } from 'node:fs'
+import { open, rename, rm } from 'node:fs/promises'
+import { Transform, type Readable } from 'node:stream'
+import { createInflateRaw, crc32, deflateRawSync, inflateRawSync } from 'node:zlib'
 
 export type ZipEntryInput = {
   name: string
   data: Uint8Array | string
 }
 
+export type ZipFileInput = ZipEntryInput | { name: string; path: string }
+
 export type ZipEntryOutput = {
   name: string
   data: Buffer
 }
 
-const CRC_TABLE = new Uint32Array(256)
-for (let i = 0; i < 256; i++) {
-  let c = i
-  for (let k = 0; k < 8; k++) {
-    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
-  }
-  CRC_TABLE[i] = c >>> 0
+export type ZipIndexEntry = {
+  name: string
+  method: number
+  crc: number
+  compressedSize: number
+  size: number
+  offset: number
 }
 
-function crc32(buf: Uint8Array): number {
-  let crc = 0xffffffff
-  for (let i = 0; i < buf.length; i++) {
-    crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)
-  }
-  return (crc ^ 0xffffffff) >>> 0
+const U32 = 0xffffffff
+const U16 = 0xffff
+const FIXED_DATE = 0x5421
+
+const cleanName = (name: string) => Buffer.from(name.replace(/\\/g, '/').replace(/^\/+/, ''), 'utf8')
+
+function u64(...values: number[]): Buffer {
+  const out = Buffer.alloc(values.length * 8)
+  values.forEach((v, i) => out.writeBigUInt64LE(BigInt(v), i * 8))
+  return out
 }
 
-/**
- * Creates a standard PKWARE ZIP archive using Deflate (method 8) with UTF-8 filenames.
- */
-export function createZip(entries: ZipEntryInput[]): Buffer {
-  const localParts: Buffer[] = []
-  const centralParts: Buffer[] = []
-  let offset = 0
+function zip64Extra(...values: number[]): Buffer {
+  const head = Buffer.alloc(4)
+  head.writeUInt16LE(1, 0)
+  head.writeUInt16LE(values.length * 8, 2)
+  return Buffer.concat([head, u64(...values)])
+}
 
-  for (const item of entries) {
-    const cleanName = item.name.replace(/\\/g, '/').replace(/^\/+/, '')
-    const nameBuf = Buffer.from(cleanName, 'utf8')
-    const rawBuf = typeof item.data === 'string' ? Buffer.from(item.data, 'utf8') : Buffer.from(item.data)
-    const crc = crc32(rawBuf)
-    const compressed = deflateRawSync(rawBuf)
-    const useDeflate = compressed.length < rawBuf.length
-    const body = useDeflate ? compressed : rawBuf
-    const method = useDeflate ? 8 : 0
+type Written = ZipIndexEntry & { nameBuf: Buffer }
 
-    // Local file header (30 bytes + name)
-    const lfh = Buffer.alloc(30)
-    lfh.writeUInt32LE(0x04034b50, 0)
-    lfh.writeUInt16LE(20, 4) // version needed: 2.0
-    lfh.writeUInt16LE(0x0800, 6) // UTF-8 filename flag
-    lfh.writeUInt16LE(method, 8)
-    lfh.writeUInt16LE(0, 10) // mod time
-    lfh.writeUInt16LE(0x5421, 12) // mod date
-    lfh.writeUInt32LE(crc, 14)
-    lfh.writeUInt32LE(body.length, 18)
-    lfh.writeUInt32LE(rawBuf.length, 22)
-    lfh.writeUInt16LE(nameBuf.length, 26)
-    lfh.writeUInt16LE(0, 28) // extra len
+/** large 為真時一律寫入 ZIP64 欄位，讓大小可在串流完成後回填。 */
+function localHeader(e: Omit<Written, 'name' | 'offset'>, large: boolean): Buffer {
+  const extra = large ? zip64Extra(e.size, e.compressedSize) : Buffer.alloc(0)
+  const h = Buffer.alloc(30)
+  h.writeUInt32LE(0x04034b50, 0)
+  h.writeUInt16LE(large ? 45 : 20, 4)
+  h.writeUInt16LE(0x0800, 6) // UTF-8 檔名
+  h.writeUInt16LE(e.method, 8)
+  h.writeUInt16LE(FIXED_DATE, 12)
+  h.writeUInt32LE(e.crc, 14)
+  h.writeUInt32LE(large ? U32 : e.compressedSize, 18)
+  h.writeUInt32LE(large ? U32 : e.size, 22)
+  h.writeUInt16LE(e.nameBuf.length, 26)
+  h.writeUInt16LE(extra.length, 28)
+  return Buffer.concat([h, e.nameBuf, extra])
+}
 
-    localParts.push(lfh, nameBuf, body)
-
-    // Central directory header (46 bytes + name)
-    const cdh = Buffer.alloc(46)
-    cdh.writeUInt32LE(0x02014b50, 0)
-    cdh.writeUInt16LE(20, 4) // version made by
-    cdh.writeUInt16LE(20, 6) // version needed
-    cdh.writeUInt16LE(0x0800, 8) // UTF-8 flag
-    cdh.writeUInt16LE(method, 10)
-    cdh.writeUInt16LE(0, 12)
-    cdh.writeUInt16LE(0x5421, 14)
-    cdh.writeUInt32LE(crc, 16)
-    cdh.writeUInt32LE(body.length, 20)
-    cdh.writeUInt32LE(rawBuf.length, 24)
-    cdh.writeUInt16LE(nameBuf.length, 28)
-    cdh.writeUInt16LE(0, 30) // extra len
-    cdh.writeUInt16LE(0, 32) // comment len
-    cdh.writeUInt16LE(0, 34) // disk start
-    cdh.writeUInt16LE(0, 36) // internal attrs
-    cdh.writeUInt32LE(0, 38) // external attrs
-    cdh.writeUInt32LE(offset, 42) // local header offset
-
-    centralParts.push(cdh, nameBuf)
-    offset += lfh.length + nameBuf.length + body.length
+function centralDirectory(entries: Written[], start: number): Buffer {
+  const parts: Buffer[] = []
+  for (const e of entries) {
+    const large = e.size >= U32 || e.compressedSize >= U32 || e.offset >= U32
+    const extra = large ? zip64Extra(e.size, e.compressedSize, e.offset) : Buffer.alloc(0)
+    const h = Buffer.alloc(46)
+    h.writeUInt32LE(0x02014b50, 0)
+    h.writeUInt16LE(large ? 45 : 20, 4)
+    h.writeUInt16LE(large ? 45 : 20, 6)
+    h.writeUInt16LE(0x0800, 8)
+    h.writeUInt16LE(e.method, 10)
+    h.writeUInt16LE(FIXED_DATE, 14)
+    h.writeUInt32LE(e.crc, 16)
+    h.writeUInt32LE(large ? U32 : e.compressedSize, 20)
+    h.writeUInt32LE(large ? U32 : e.size, 24)
+    h.writeUInt16LE(e.nameBuf.length, 28)
+    h.writeUInt16LE(extra.length, 30)
+    h.writeUInt32LE(large ? U32 : e.offset, 42)
+    parts.push(h, e.nameBuf, extra)
   }
-
-  const centralDir = Buffer.concat(centralParts)
+  const size = parts.reduce((n, p) => n + p.length, 0)
+  const count = entries.length
+  if (count >= U16 || size >= U32 || start >= U32) {
+    const end = Buffer.alloc(24)
+    end.writeUInt32LE(0x06064b50, 0)
+    end.writeBigUInt64LE(44n, 4)
+    end.writeUInt16LE(45, 12)
+    end.writeUInt16LE(45, 14)
+    const locator = Buffer.alloc(20)
+    locator.writeUInt32LE(0x07064b50, 0)
+    locator.writeBigUInt64LE(BigInt(start + size), 8)
+    locator.writeUInt32LE(1, 16)
+    parts.push(end, u64(count, count, size, start), locator)
+  }
   const eocd = Buffer.alloc(22)
   eocd.writeUInt32LE(0x06054b50, 0)
-  eocd.writeUInt16LE(0, 4) // disk number
-  eocd.writeUInt16LE(0, 6) // start disk
-  eocd.writeUInt16LE(entries.length, 8)
-  eocd.writeUInt16LE(entries.length, 10)
-  eocd.writeUInt32LE(centralDir.length, 12)
-  eocd.writeUInt32LE(offset, 16)
-  eocd.writeUInt16LE(0, 20) // comment len
-
-  return Buffer.concat([...localParts, centralDir, eocd])
+  eocd.writeUInt16LE(Math.min(count, U16), 8)
+  eocd.writeUInt16LE(Math.min(count, U16), 10)
+  eocd.writeUInt32LE(Math.min(size, U32), 12)
+  eocd.writeUInt32LE(Math.min(start, U32), 16)
+  return Buffer.concat([...parts, eocd])
 }
 
-/**
- * Parses a standard ZIP archive (Stored method 0 and Deflate method 8) with CRC32 verification.
- */
-export function parseZip(zipBuf: Uint8Array): ZipEntryOutput[] {
-  const buf = Buffer.from(zipBuf)
-  // Locate End of Central Directory (EOCD) scanning backwards
-  let eocdPos = -1
-  const minPos = Math.max(0, buf.length - 65557)
-  for (let i = buf.length - 22; i >= minPos; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) {
-      eocdPos = i
-      break
-    }
+function packEntry(item: ZipEntryInput, offset: number): { entry: Written; bytes: Buffer } {
+  const raw = Buffer.from(item.data as Uint8Array)
+  const deflated = deflateRawSync(raw)
+  const smaller = deflated.length < raw.length
+  const body = smaller ? deflated : raw
+  const nameBuf = cleanName(item.name)
+  const entry: Written = {
+    name: nameBuf.toString('utf8'),
+    nameBuf,
+    method: smaller ? 8 : 0,
+    crc: crc32(raw),
+    compressedSize: body.length,
+    size: raw.length,
+    offset,
   }
-  if (eocdPos < 0) throw new Error('無效的 ZIP 檔案（找不到中央目錄結尾）')
+  return { entry, bytes: Buffer.concat([localHeader(entry, false), body]) }
+}
 
-  const totalEntries = buf.readUInt16LE(eocdPos + 10)
-  const cdOffset = buf.readUInt32LE(eocdPos + 16)
-  const entries: ZipEntryOutput[] = []
-  let pos = cdOffset
+/** 在記憶體中建立 ZIP，只適合少量內容。含原檔的匯出請用 writeZip。 */
+export function createZip(entries: ZipEntryInput[]): Buffer {
+  const parts: Buffer[] = []
+  const written: Written[] = []
+  let offset = 0
+  for (const item of entries) {
+    const { entry, bytes } = packEntry(item, offset)
+    written.push(entry)
+    parts.push(bytes)
+    offset += bytes.length
+  }
+  return Buffer.concat([...parts, centralDirectory(written, offset)])
+}
 
-  for (let i = 0; i < totalEntries; i++) {
-    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
-      throw new Error('ZIP 中央目錄結構損壞')
+/** 邊讀邊寫 ZIP，記憶體用量不隨原檔大小增加。完成後才換成正式檔名。 */
+export async function writeZip(dest: string, entries: ZipFileInput[]): Promise<void> {
+  const tmp = `${dest}.tmp`
+  const out = await open(tmp, 'w')
+  try {
+    const written: Written[] = []
+    let offset = 0
+    const write = async (data: Uint8Array, at: number) => {
+      let done = 0
+      while (done < data.length) done += (await out.write(data, done, data.length - done, at + done)).bytesWritten
     }
-    const method = buf.readUInt16LE(pos + 10)
-    const expectedCrc = buf.readUInt32LE(pos + 16)
-    const compSize = buf.readUInt32LE(pos + 20)
-    const uncompSize = buf.readUInt32LE(pos + 24)
-    const nameLen = buf.readUInt16LE(pos + 28)
-    const extraLen = buf.readUInt16LE(pos + 30)
-    const commentLen = buf.readUInt16LE(pos + 32)
-    const localOffset = buf.readUInt32LE(pos + 42)
-    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
-    pos += 46 + nameLen + extraLen + commentLen
-
-    // Read local header
-    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
-      throw new Error(`ZIP 項目 ${name} 本機標頭損壞`)
+    for (const item of entries) {
+      if ('data' in item) {
+        const { entry, bytes } = packEntry(item, offset)
+        await write(bytes, offset)
+        written.push(entry)
+        offset += bytes.length
+        continue
+      }
+      const nameBuf = cleanName(item.name)
+      const entry: Written = {
+        name: nameBuf.toString('utf8'),
+        nameBuf,
+        method: 0,
+        crc: 0,
+        compressedSize: 0,
+        size: 0,
+        offset,
+      }
+      const start = offset
+      offset += localHeader(entry, true).length
+      for await (const chunk of createReadStream(item.path, { highWaterMark: 1 << 20 }) as AsyncIterable<Buffer>) {
+        entry.crc = crc32(chunk, entry.crc)
+        entry.size += chunk.length
+        await write(chunk, offset)
+        offset += chunk.length
+      }
+      entry.compressedSize = entry.size
+      await write(localHeader(entry, true), start)
+      written.push(entry)
     }
-    const lNameLen = buf.readUInt16LE(localOffset + 26)
-    const lExtraLen = buf.readUInt16LE(localOffset + 28)
-    const dataStart = localOffset + 30 + lNameLen + lExtraLen
-    const slice = buf.subarray(dataStart, dataStart + compSize)
+    await write(centralDirectory(written, offset), offset)
+    await out.sync()
+    await out.close()
+    await rename(tmp, dest)
+  } catch (err) {
+    await out.close().catch(() => {})
+    await rm(tmp, { force: true })
+    if ((err as NodeJS.ErrnoException).code === 'ENOSPC') throw Error('磁碟空間不足，無法完成匯出')
+    throw err
+  }
+}
 
-    let data: Buffer
-    if (method === 0) {
-      data = Buffer.from(slice)
-    } else if (method === 8) {
-      data = inflateRawSync(slice)
+/** 只讀取中央目錄，個別內容需要時才讀取。 */
+export class ZipReader {
+  readonly entries: ZipIndexEntry[] = []
+  private readonly size: number
+  private readonly readAt: (pos: number, len: number) => Buffer
+  private readonly path?: string
+  private readonly fd?: number
+
+  constructor(source: string | Uint8Array) {
+    if (typeof source === 'string') {
+      const fd = openSync(source, 'r')
+      this.path = source
+      this.fd = fd
+      this.size = fstatSync(fd).size
+      this.readAt = (pos, len) => {
+        const buf = Buffer.alloc(len)
+        let done = 0
+        while (done < len) {
+          const n = readSync(fd, buf, done, len - done, pos + done)
+          if (!n) break
+          done += n
+        }
+        return buf.subarray(0, done)
+      }
     } else {
-      throw new Error(`不支援的 ZIP 壓縮方式: ${method}`)
+      const buf = Buffer.from(source.buffer, source.byteOffset, source.byteLength)
+      this.size = buf.length
+      this.readAt = (pos, len) => buf.subarray(pos, pos + len)
     }
-
-    if (data.length !== uncompSize) {
-      throw new Error(`ZIP 項目 ${name} 解壓長度不符`)
-    }
-    if (crc32(data) !== expectedCrc) {
-      throw new Error(`ZIP 項目 ${name} CRC32 校驗失敗`)
-    }
-    if (!name.endsWith('/')) {
-      entries.push({ name, data })
+    try {
+      this.readIndex()
+    } catch (err) {
+      this.close()
+      throw err
     }
   }
-  return entries
+
+  /** 位置與長度都來自檔案本身，配置記憶體前先確認沒有超出範圍。 */
+  private at(pos: number, len: number): Buffer {
+    if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(len) || pos < 0 || len < 0 || pos + len > this.size) {
+      throw new Error('ZIP 結構損壞或檔案不完整')
+    }
+    return this.readAt(pos, len)
+  }
+
+  private readIndex() {
+    const tailLen = Math.min(this.size, 65557)
+    const tail = this.at(this.size - tailLen, tailLen)
+    let eocd = -1
+    for (let i = tail.length - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        eocd = i
+        break
+      }
+    }
+    if (eocd < 0) throw new Error('無效的 ZIP 檔案（找不到中央目錄結尾）')
+    let count = tail.readUInt16LE(eocd + 10)
+    let cdSize = tail.readUInt32LE(eocd + 12)
+    let cdStart = tail.readUInt32LE(eocd + 16)
+    if (eocd >= 20 && tail.readUInt32LE(eocd - 20) === 0x07064b50) {
+      const end = this.at(Number(tail.readBigUInt64LE(eocd - 12)), 56)
+      if (end.readUInt32LE(0) !== 0x06064b50) throw new Error('ZIP 中央目錄結構損壞')
+      count = Number(end.readBigUInt64LE(32))
+      cdSize = Number(end.readBigUInt64LE(40))
+      cdStart = Number(end.readBigUInt64LE(48))
+    }
+    const cd = this.at(cdStart, cdSize)
+    let pos = 0
+    for (let i = 0; i < count; i++) {
+      if (pos + 46 > cd.length || cd.readUInt32LE(pos) !== 0x02014b50) throw new Error('ZIP 中央目錄結構損壞')
+      const nameLen = cd.readUInt16LE(pos + 28)
+      const extraLen = cd.readUInt16LE(pos + 30)
+      const e: ZipIndexEntry = {
+        name: cd.subarray(pos + 46, pos + 46 + nameLen).toString('utf8'),
+        method: cd.readUInt16LE(pos + 10),
+        crc: cd.readUInt32LE(pos + 16),
+        compressedSize: cd.readUInt32LE(pos + 20),
+        size: cd.readUInt32LE(pos + 24),
+        offset: cd.readUInt32LE(pos + 42),
+      }
+      const extra = cd.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen)
+      for (let p = 0; p + 4 <= extra.length; p += 4 + extra.readUInt16LE(p + 2)) {
+        if (extra.readUInt16LE(p) !== 1) continue
+        let q = p + 4
+        const next = () => {
+          if (q + 8 > extra.length) throw new Error('ZIP 中央目錄結構損壞')
+          q += 8
+          return Number(extra.readBigUInt64LE(q - 8))
+        }
+        if (e.size === U32) e.size = next()
+        if (e.compressedSize === U32) e.compressedSize = next()
+        if (e.offset === U32) e.offset = next()
+        break
+      }
+      pos += 46 + nameLen + extraLen + cd.readUInt16LE(pos + 32)
+      if (!e.name.endsWith('/')) this.entries.push(e)
+    }
+  }
+
+  private bodyStart(e: ZipIndexEntry): number {
+    const h = this.at(e.offset, 30)
+    if (h.readUInt32LE(0) !== 0x04034b50) throw new Error(`ZIP 項目 ${e.name} 本機標頭損壞`)
+    if (e.method !== 0 && e.method !== 8) throw new Error(`不支援的 ZIP 壓縮方式: ${e.method}`)
+    const start = e.offset + 30 + h.readUInt16LE(26) + h.readUInt16LE(28)
+    if (start + e.compressedSize > this.size) throw new Error('ZIP 結構損壞或檔案不完整')
+    return start
+  }
+
+  read(e: ZipIndexEntry): Buffer {
+    const body = this.at(this.bodyStart(e), e.compressedSize)
+    let data: Buffer
+    try {
+      data = e.method === 0 ? Buffer.from(body) : inflateRawSync(body, { maxOutputLength: Math.max(1, e.size) })
+    } catch {
+      throw new Error(`ZIP 項目 ${e.name} 解壓失敗`)
+    }
+    if (data.length !== e.size) throw new Error(`ZIP 項目 ${e.name} 解壓長度不符`)
+    if (crc32(data) !== e.crc) throw new Error(`ZIP 項目 ${e.name} CRC32 校驗失敗`)
+    return data
+  }
+
+  /** 邊讀邊檢查長度與 CRC32。只適用於以路徑開啟的 ZIP。 */
+  stream(e: ZipIndexEntry): Readable {
+    if (!this.path) throw new Error('記憶體中的 ZIP 不支援串流讀取')
+    const start = this.bodyStart(e)
+    let crc = 0
+    let size = 0
+    const check = new Transform({
+      transform(chunk: Buffer, _enc, done) {
+        size += chunk.length
+        if (size > e.size) return done(new Error(`ZIP 項目 ${e.name} 解壓長度不符`))
+        crc = crc32(chunk, crc)
+        done(null, chunk)
+      },
+      flush(done) {
+        done(size !== e.size || crc !== e.crc ? new Error(`ZIP 項目 ${e.name} CRC32 校驗失敗`) : null)
+      },
+    })
+    if (!e.compressedSize) {
+      check.end()
+      return check
+    }
+    const src = createReadStream(this.path, { start, end: start + e.compressedSize - 1, highWaterMark: 1 << 20 })
+    const fail = (err: Error) => check.destroy(err)
+    src.on('error', fail)
+    check.on('close', () => src.destroy())
+    if (e.method === 0) return src.pipe(check)
+    const inflate = createInflateRaw()
+    inflate.on('error', fail)
+    check.on('close', () => inflate.destroy())
+    return src.pipe(inflate).pipe(check)
+  }
+
+  close() {
+    if (this.fd !== undefined) closeSync(this.fd)
+  }
+}
+
+/** 一次讀出全部內容，只適合少量資料。 */
+export function parseZip(zipBuf: Uint8Array): ZipEntryOutput[] {
+  const zip = new ZipReader(zipBuf)
+  return zip.entries.map((e) => ({ name: e.name, data: zip.read(e) }))
 }

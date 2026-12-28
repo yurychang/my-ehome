@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { createWriteStream, rmSync } from 'node:fs'
 import type { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { join } from 'node:path'
 import { LibraryStore } from './library.ts'
 import {
@@ -94,10 +96,14 @@ import {
 import {
   applyImport,
   buildExport,
+  exportToFile,
   parseImportPayload,
   previewImport,
   selectEntriesForExport,
+  withImportFile,
   type ExportOutput,
+  type ExportSummary,
+  type ParsedImportData,
 } from './exchange.ts'
 import {
   EXTERNAL_ACTOR,
@@ -109,6 +115,23 @@ import { SyncProviderError } from './sync-provider.ts'
 import type { GoogleTokens } from './google-oauth.ts'
 
 export { CoreError }
+
+/** 以 JSON base64 回應時可放入的原檔總量，更大的匯出請用 raw 模式。 */
+const MAX_INLINE_EXPORT_BYTES = 25 * 1024 * 1024
+
+export type AgentImportOptions = {
+  format: ExportFormat
+  policy?: ImportConflictPolicy
+  targetFolderId?: string
+  dryRun?: boolean
+  filename?: string
+}
+export type AgentImportResult =
+  | { dryRun: true; preview: ImportPreview }
+  | { dryRun: false; preview: ImportPreview; result: ImportResult }
+
+const importSummary = (r: ImportResult) =>
+  `匯入 ${r.importedNotes} 篇筆記、${r.importedFiles} 個檔案、${r.importedAssets} 個原檔`
 
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex')
@@ -720,6 +743,30 @@ export class CoreService {
     return buildExport(this.store, entries, format)
   }
 
+  /** 直接寫入使用者選擇的位置，回傳摘要與缺漏的原檔。 */
+  userExportFile(format: ExportFormat, path: string): Promise<ExportSummary> {
+    const entries = selectEntriesForExport(this.lib.items, { secret: this.store.secret, agent: null })
+    return exportToFile(this.store, entries, format, path)
+  }
+
+  userPreviewImportFile(format: ExportFormat, path: string, filenameHint?: string): Promise<ImportPreview> {
+    return withImportFile(this.store, format, path, filenameHint, (parsed) =>
+      previewImport(this.store, this.lib.items, parsed),
+    )
+  }
+
+  userApplyImportFile(
+    format: ExportFormat,
+    path: string,
+    policy: ImportConflictPolicy = 'keep_both',
+    filenameHint?: string,
+  ): Promise<{ result: ImportResult; library: Library }> {
+    return withImportFile(this.store, format, path, filenameHint, async (parsed, stage) => {
+      await stage()
+      return this.commitUserImport(format, parsed, policy)
+    })
+  }
+
   userPreviewImport(format: ExportFormat, rawData: Buffer | string, filenameHint?: string): ImportPreview {
     const parsed = parseImportPayload(format, rawData, filenameHint)
     return previewImport(this.store, this.lib.items, parsed)
@@ -731,7 +778,14 @@ export class CoreService {
     policy: ImportConflictPolicy = 'keep_both',
     filenameHint?: string,
   ): { result: ImportResult; library: Library } {
-    const parsed = parseImportPayload(format, rawData, filenameHint)
+    return this.commitUserImport(format, parseImportPayload(format, rawData, filenameHint), policy)
+  }
+
+  private commitUserImport(
+    format: ExportFormat,
+    parsed: ParsedImportData,
+    policy: ImportConflictPolicy,
+  ): { result: ImportResult; library: Library } {
     let recoveryPointId: string | undefined
     if (policy === 'overwrite') {
       const rp = this.store.createRecoveryPoint(this.lib, `匯入覆蓋前復原點 (${format})`, this.syncEngine.getConfig().provider)
@@ -743,7 +797,7 @@ export class CoreService {
     this.lib = structuredClone(nextLib)
     this.bumpVersion()
     this.scheduleAutoSync()
-    this.audit(USER_ACTOR, 'exchange.import', 'exchange', format, 'ok', undefined, `匯入 ${result.importedNotes} 篇筆記、${result.importedAssets} 個附件`)
+    this.audit(USER_ACTOR, 'exchange.import', 'exchange', format, 'ok', undefined, importSummary(result))
     return {
       result: { ...result, ...(recoveryPointId ? { recoveryPointId } : {}) },
       library: this.userLoad(),
@@ -2896,10 +2950,10 @@ export class CoreService {
   // Phase 3: Agent Exchange (Export / Import with strict privacy projection)
   // =========================================================================
 
-  agentExport(
+  private agentExportEntries(
     agent: AgentConfig,
     opts: { format: ExportFormat; noteIds?: string[]; includeTrash?: boolean },
-  ): ExportOutput {
+  ): Entry[] {
     if (!agent.permissions.read) {
       this.deny(agent, 'export', 'exchange', opts.format, 403, 'FORBIDDEN', '無權匯出筆記')
     }
@@ -2907,58 +2961,111 @@ export class CoreService {
       throw new CoreError(422, 'INVALID_FORMAT', '不支援的匯出格式，請使用 markdown、json 或 zip')
     }
     const includeTrash = Boolean(opts.includeTrash && agent.permissions.readTrash)
-    const entries = selectEntriesForExport(this.lib.items, {
+    return selectEntriesForExport(this.lib.items, {
       secret: this.store.secret,
       agent,
       noteIds: opts.noteIds,
       includeTrash,
     })
-    const out = buildExport(this.store, entries, opts.format)
+  }
+
+  private auditExport(agent: AgentConfig, out: ExportSummary) {
     this.audit(
       actorOf(agent),
       'exchange.export',
       'exchange',
-      opts.format,
+      out.format,
       'ok',
       undefined,
-      `匯出 ${opts.format} (${out.noteCount} 篇筆記、${out.assetCount} 個附件)`,
+      `匯出 ${out.format} (${out.noteCount} 篇筆記、${out.fileCount} 個檔案、${out.assetCount} 個原檔)`,
     )
+  }
+
+  agentExport(
+    agent: AgentConfig,
+    opts: { format: ExportFormat; noteIds?: string[]; includeTrash?: boolean },
+  ): ExportOutput {
+    const out = buildExport(this.store, this.agentExportEntries(agent, opts), opts.format, MAX_INLINE_EXPORT_BYTES)
+    this.auditExport(agent, out)
     return out
   }
 
-  agentImport(
+  /** 先寫成暫存檔再交給 send 串流送出，結束後刪除。 */
+  async agentExportStream(
     agent: AgentConfig,
-    opts: {
-      format: ExportFormat
-      data: Buffer | string
-      policy?: ImportConflictPolicy
-      targetFolderId?: string
-      dryRun?: boolean
-      filename?: string
-    },
-  ): { dryRun: true; preview: ImportPreview } | { dryRun: false; preview: ImportPreview; result: ImportResult } {
+    opts: { format: ExportFormat; noteIds?: string[]; includeTrash?: boolean },
+    send: (path: string, out: ExportSummary) => Promise<void>,
+  ): Promise<void> {
+    const entries = this.agentExportEntries(agent, opts)
+    const tmp = this.store.incomingPath()
+    try {
+      const out = await exportToFile(this.store, entries, opts.format, tmp)
+      this.auditExport(agent, out)
+      await send(tmp, out)
+    } finally {
+      rmSync(tmp, { force: true })
+    }
+  }
+
+  agentImport(agent: AgentConfig, opts: AgentImportOptions & { data: Buffer | string }): AgentImportResult {
+    this.checkAgentImport(agent, opts)
+    return this.finishAgentImport(agent, opts, parseImportPayload(opts.format, opts.data, opts.filename))
+  }
+
+  /** 先檢查權限再接收內容，原檔以串流寫入並校驗。 */
+  async agentImportStream(
+    agent: AgentConfig,
+    opts: AgentImportOptions,
+    source: Readable,
+  ): Promise<AgentImportResult> {
+    this.checkAgentImport(agent, opts)
+    const tmp = this.store.incomingPath()
+    try {
+      await pipeline(source, createWriteStream(tmp))
+      return await withImportFile(this.store, opts.format, tmp, opts.filename, async (parsed, stage) => {
+        if (!opts.dryRun) await stage()
+        return this.finishAgentImport(agent, opts, parsed)
+      })
+    } finally {
+      rmSync(tmp, { force: true })
+    }
+  }
+
+  /** 回傳匯入的目標資料夾。 */
+  private checkAgentImport(agent: AgentConfig, opts: AgentImportOptions): string | undefined {
     if (!agent.permissions.createNote) {
       this.deny(agent, 'import', 'exchange', opts.format, 403, 'FORBIDDEN', '無權匯入筆記')
     }
     if (!['markdown', 'json', 'zip'].includes(opts.format)) {
       throw new CoreError(422, 'INVALID_FORMAT', '不支援的匯入格式，請使用 markdown、json 或 zip')
     }
-    const policy: ImportConflictPolicy = opts.policy || 'keep_both'
-    if (policy === 'overwrite' && !agent.permissions.editAny) {
+    if (opts.policy === 'overwrite' && !agent.permissions.editAny) {
       this.deny(agent, 'import', 'exchange', opts.format, 403, 'FORBIDDEN', '覆蓋既有筆記需要 editAny 權限')
     }
     if (opts.targetFolderId) {
       const folder = this.requireVisibleNote(agent, opts.targetFolderId, 'import', { allowFolder: true })
       if (!folder.folder) throw new CoreError(422, 'INVALID_ARGUMENT', 'targetFolderId 必須為資料夾')
-    } else if (agent.allowedFolders.length > 0) {
-      // Auto-scope into first allowed folder when restricted
-      opts = { ...opts, targetFolderId: agent.allowedFolders[0] }
+      return opts.targetFolderId
     }
+    // Auto-scope into first allowed folder when restricted
+    return agent.allowedFolders[0]
+  }
 
-    const parsed = parseImportPayload(opts.format, opts.data, opts.filename)
+  private finishAgentImport(
+    agent: AgentConfig,
+    opts: AgentImportOptions,
+    parsed: ParsedImportData,
+  ): AgentImportResult {
+    // 串流期間資料夾或權限可能已改變，寫入前再檢查一次
+    const targetFolderId = this.checkAgentImport(agent, opts)
+    const policy: ImportConflictPolicy = opts.policy || 'keep_both'
+    // 不在本機與無權使用的原檔都回報為遺失，避免透露私密原檔是否存在
+    const usable = (hash: string) =>
+      canAgentSeeAsset(agent, this.lib.items, hash) ||
+      (this.store.hasAssetFile(hash) && canAgentUseAsset(agent, this.lib.items, hash))
     // Preview only checks conflicts against notes visible to this Agent so hidden IDs are never leaked!
     const visibleItems = this.lib.items.filter((x) => canAgentSeeEntry(agent, this.lib.items, x))
-    const preview = previewImport(this.store, visibleItems, parsed)
+    const preview = previewImport(this.store, visibleItems, parsed, usable)
 
     if (opts.dryRun) {
       return { dryRun: true, preview }
@@ -2977,8 +3084,10 @@ export class CoreService {
     }
 
     const { nextItems, result } = applyImport(this.store, this.lib.items, parsed, policy, actorOf(agent), {
-      targetFolderId: opts.targetFolderId,
+      targetFolderId,
       allowPrivate: agent.permissions.createPrivate,
+      usable,
+      visible: (n) => canAgentSeeEntry(agent, this.lib.items, n),
     })
     const nextLib: Library = { ...this.lib, items: nextItems }
     this.store.save(nextLib, { actor: actorOf(agent), summary: `Agent 匯入 ${opts.format}` })
@@ -2992,7 +3101,7 @@ export class CoreService {
       opts.format,
       'ok',
       undefined,
-      `匯入 ${result.importedNotes} 篇筆記、${result.importedAssets} 個附件`,
+      importSummary(result),
     )
     return { dryRun: false, preview, result }
   }
@@ -3149,8 +3258,8 @@ export class CoreService {
         '/batches': { post: { summary: '提交批次操作（dry_run、atomic、best_effort）' } },
         '/batches/{id}': { get: { summary: '查詢本人發起的操作群組狀態' } },
         '/batches/{id}/undo': { post: { summary: '復原操作群組並保留後續未衝突修改' } },
-        '/exports': { post: { summary: '依 Agent 授權投影匯出 Markdown、JSON 或 ZIP（不含未授權私密原文與私密附件）' } },
-        '/imports': { post: { summary: '預覽或匯入 Markdown、JSON 或 ZIP（支援 dry_run、keep_both、skip、overwrite）' } },
+        '/exports': { post: { summary: '依 Agent 授權投影匯出 Markdown、JSON 或 ZIP（不含未授權私密原文與私密原檔，missing 列出不在本機的原檔）。raw 為 true 時直接串流檔案，超過 25 MB 時必須使用' } },
+        '/imports': { post: { summary: '預覽或匯入 Markdown、JSON 或 ZIP（支援 dry_run、keep_both、skip、overwrite）。大型 ZIP 請以 application/octet-stream 串流，並將 format、policy、targetFolderId、dryRun 放在查詢參數' } },
         '/notes/{id}/backlinks': { get: { summary: '取得指向此筆記的授權可見反向連結（含連結、嵌入與關聯屬性）' } },
         '/templates': { get: { summary: '列出共用範本' } },
         '/templates/{id}/apply': { post: { summary: '套用範本並展開日期時間標記' } },

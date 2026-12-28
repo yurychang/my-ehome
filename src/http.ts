@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { timingSafeEqual } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
+import { basename } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { parseRange } from './asset-response.ts'
 import { CoreError, CoreService } from './core.ts'
@@ -348,37 +349,19 @@ export async function startCoreHttpServer(
         }
         if (method === 'POST' && sub === '/exchange/export') {
           const body = await readJsonBody(req)
-          const fmt = (body.format || 'json') as ExportFormat
-          const noteIds = Array.isArray(body.noteIds) ? body.noteIds.map(String) : undefined
-          const out = core.userExport(fmt, noteIds)
-          return sendJson(res, 200, {
-            format: out.format,
-            filename: out.filename,
-            mime: out.mime,
-            noteCount: out.noteCount,
-            assetCount: out.assetCount,
-            dataBase64: out.data.toString('base64'),
-          })
+          return sendJson(res, 200, await core.userExportFile(body.format as ExportFormat, String(body.path || '')))
         }
-        if (method === 'POST' && sub === '/exchange/import/preview') {
+        m = sub.match(/^\/exchange\/import\/(preview|apply)$/)
+        if (method === 'POST' && m) {
           const body = await readJsonBody(req)
-          const fmt = (body.format || 'json') as ExportFormat
-          const buf = Buffer.from(String(body.dataBase64 || ''), 'base64')
+          const format = body.format as ExportFormat
+          const path = String(body.path || '')
           return sendJson(
             res,
             200,
-            core.userPreviewImport(fmt, buf, body.filename ? String(body.filename) : undefined),
-          )
-        }
-        if (method === 'POST' && sub === '/exchange/import/apply') {
-          const body = await readJsonBody(req)
-          const fmt = (body.format || 'json') as ExportFormat
-          const buf = Buffer.from(String(body.dataBase64 || ''), 'base64')
-          const policy = (body.policy || 'keep_both') as ImportConflictPolicy
-          return sendJson(
-            res,
-            200,
-            core.userApplyImport(fmt, buf, policy, body.filename ? String(body.filename) : undefined),
+            m[1] === 'preview'
+              ? await core.userPreviewImportFile(format, path, basename(path))
+              : await core.userApplyImportFile(format, path, body.policy as ImportConflictPolicy, basename(path)),
           )
         }
         // Phase 4 Internal: Compound Search, Saved Searches, Templates, Backlinks, Tags, Quick Note
@@ -696,32 +679,53 @@ export async function startCoreHttpServer(
         const body = await readJsonBody(req)
         const format = (body.format || 'json') as ExportFormat
         const noteIds = Array.isArray(body.noteIds) ? body.noteIds.map(String) : undefined
-        const out = core.agentExport(agent, {
-          format,
-          noteIds,
-          includeTrash: Boolean(body.includeTrash),
-        })
+        const opts = { format, noteIds, includeTrash: Boolean(body.includeTrash) }
         if (body.raw === true || req.headers.accept === 'application/octet-stream') {
-          res.writeHead(200, {
-            'content-type': out.mime,
-            'content-disposition': `attachment; filename="${encodeURIComponent(out.filename)}"`,
-            'cache-control': 'no-store',
+          return await core.agentExportStream(agent, opts, async (file, out) => {
+            const { size } = await stat(file)
+            res.writeHead(200, {
+              'content-type': out.mime,
+              'content-length': size,
+              'content-disposition': `attachment; filename="${encodeURIComponent(out.filename)}"`,
+              'cache-control': 'no-store',
+              'x-note-count': out.noteCount,
+              'x-file-count': out.fileCount,
+              'x-asset-count': out.assetCount,
+              'x-missing-count': out.missing.length,
+            })
+            await pipeline(createReadStream(file), res).catch(() => res.destroy())
           })
-          res.end(out.data)
-          return
         }
+        const out = core.agentExport(agent, opts)
         return sendJson(res, 200, {
           format: out.format,
           filename: out.filename,
           mime: out.mime,
           noteCount: out.noteCount,
+          fileCount: out.fileCount,
           assetCount: out.assetCount,
+          missing: out.missing,
           ...(format !== 'zip' ? { content: out.data.toString('utf8') } : {}),
           dataBase64: out.data.toString('base64'),
         })
       }
 
       if (method === 'POST' && sub === '/imports') {
+        if (String(req.headers['content-type'] || '').includes('application/octet-stream')) {
+          const q = url.searchParams
+          const out = await core.agentImportStream(
+            agent,
+            {
+              format: (q.get('format') || 'zip') as ExportFormat,
+              policy: (q.get('policy') || undefined) as ImportConflictPolicy | undefined,
+              targetFolderId: q.get('targetFolderId') || undefined,
+              dryRun: q.get('dryRun') === 'true',
+              filename: req.headers['x-filename'] ? uploadName(req) : undefined,
+            },
+            req,
+          )
+          return sendJson(res, out.dryRun ? 200 : 201, out)
+        }
         const body = await readJsonBody(req)
         const format = (body.format || 'json') as ExportFormat
         const rawData =

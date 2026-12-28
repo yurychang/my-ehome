@@ -1,5 +1,5 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, shell, globalShortcut, Tray, Menu, nativeImage } from 'electron'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { chmod, copyFile, mkdir, readdir, rm } from 'node:fs/promises'
 import { request } from 'node:http'
 import { join, basename, extname } from 'node:path'
@@ -365,23 +365,17 @@ if (!app.requestSingleInstanceLock()) {
       )
       ipcMain.handle('rebuild-index', () => internalCall('POST', '/system/rebuild-index'))
       ipcMain.handle('export-file', async (_, format: ExportFormat) => {
-        const exp = await internalCall<{
-          filename: string
-          dataBase64: string
-        }>('POST', '/exchange/export', { format })
-        const filters =
-          format === 'markdown'
-            ? [{ name: 'Markdown', extensions: ['md'] }]
-            : format === 'json'
-              ? [{ name: 'JSON', extensions: ['json'] }]
-              : [{ name: 'ZIP', extensions: ['zip'] }]
+        const [name, extension] = { markdown: ['Markdown', 'md'], json: ['JSON', 'json'], zip: ['ZIP', 'zip'] }[format]
         const res = await dialog.showSaveDialog(win, {
-          defaultPath: exp.filename,
-          filters,
+          defaultPath: `my-ehome-${new Date().toISOString().slice(0, 10)}.${extension}`,
+          filters: [{ name, extensions: [extension] }],
         })
         if (res.canceled || !res.filePath) return { canceled: true }
-        writeFileSync(res.filePath, Buffer.from(exp.dataBase64, 'base64'))
-        return { canceled: false, filePath: res.filePath }
+        const { missing } = await internalCall<{ missing: string[] }>('POST', '/exchange/export', {
+          format,
+          path: res.filePath,
+        })
+        return { canceled: false, filePath: res.filePath, missing }
       })
       ipcMain.handle('import-pick-preview', async () => {
         const res = await dialog.showOpenDialog(win, {
@@ -393,25 +387,16 @@ if (!app.requestSingleInstanceLock()) {
         const filePath = res.filePaths[0]
         const ext = extname(filePath).toLowerCase()
         const format: ExportFormat = ext === '.zip' ? 'zip' : ext === '.json' ? 'json' : 'markdown'
-        const dataBase64 = readFileSync(filePath).toString('base64')
         const preview = await internalCall<ImportPreview>('POST', '/exchange/import/preview', {
           format,
-          dataBase64,
-          filename: basename(filePath),
+          path: filePath,
         })
         return { canceled: false, filePath, format, preview }
       })
       ipcMain.handle(
         'import-execute',
-        (_, filePath: string, format: ExportFormat, policy: ImportConflictPolicy) => {
-          const dataBase64 = readFileSync(filePath).toString('base64')
-          return internalCall('POST', '/exchange/import/apply', {
-            format,
-            dataBase64,
-            policy,
-            filename: basename(filePath),
-          })
-        },
+        (_, filePath: string, format: ExportFormat, policy: ImportConflictPolicy) =>
+          internalCall('POST', '/exchange/import/apply', { format, path: filePath, policy }),
       )
 
       // Phase 4 IPC: Compound Search, Saved Searches, Templates, Backlinks, Tags, Quick Note, Multi-Window

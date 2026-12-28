@@ -725,14 +725,17 @@ export function ExchangeTab({
     format: ExportFormat
     preview: ImportPreview
   } | null>(null)
+  const [missing, setMissing] = useState<string[]>([])
   const [policy, setPolicy] = useState<ImportConflictPolicy>('keep_both')
 
   async function doExport(format: ExportFormat) {
     setBusy(true)
+    setMissing([])
     try {
       const res = await home.exportFile(format)
       if (!res.canceled && res.filePath) {
         toast.success(`已匯出 ${format.toUpperCase()} 至 ${res.filePath}`)
+        setMissing(res.missing || [])
       }
     } catch (e) {
       onWarn(e instanceof Error ? e.message : '匯出失敗')
@@ -766,8 +769,9 @@ export function ExchangeTab({
       )
       onLibraryChange(library)
       setImportDraft(null)
+      if (result.warnings.length) onWarn(result.warnings.slice(0, 5).join('；'))
       toast.success(
-        `匯入完成: 新增 ${result.importedNotes} 篇筆記、${result.importedFolders} 個資料夾、${result.importedAssets} 個附件` +
+        `匯入完成: 新增 ${result.importedNotes} 篇筆記、${result.importedFiles} 個檔案、${result.importedFolders} 個資料夾` +
           (result.overwritten ? `、覆蓋 ${result.overwritten} 筆` : '') +
           (result.skipped ? `、略過 ${result.skipped} 筆` : ''),
       )
@@ -784,10 +788,10 @@ export function ExchangeTab({
 
       <h3>
         <Download />
-        匯出筆記
+        匯出筆記與檔案
       </h3>
       <small>
-        Markdown 保證文字可讀；JSON 保留完整結構與私密標記；ZIP 包含可攜原始附件與可讀文字副本。
+        Markdown 保證文字可讀；JSON 保留完整結構與私密標記，但不含原檔；ZIP 另含所有附件與檔案的原檔，可完整匯入另一台裝置。
       </small>
       <div className="syncToolbar">
         <button disabled={busy} onClick={() => doExport('markdown')}>
@@ -797,13 +801,27 @@ export function ExchangeTab({
           匯出 JSON (.json)
         </button>
         <button className="primary" disabled={busy} onClick={() => doExport('zip')}>
-          匯出 ZIP（含原始附件）
+          匯出 ZIP（含原檔）
         </button>
       </div>
+      {missing.length > 0 && (
+        <div className="warnBox" id="export-missing">
+          <AlertTriangle />
+          <div>
+            <strong>有 {missing.length} 個原檔不在這台裝置，未放入 ZIP</strong>
+            <small>名稱與說明仍已匯出。下載原檔後重新匯出即可補齊。</small>
+            <ul className="assetList">
+              {missing.map((name, i) => (
+                <li key={i}>{name}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
 
       <h3>
         <Upload />
-        匯入筆記（匯入前預覽衝突與遺失引用）
+        匯入筆記與檔案（匯入前預覽衝突與遺失引用）
       </h3>
       <div className="syncToolbar">
         <button disabled={busy} onClick={pickImport}>
@@ -820,8 +838,8 @@ export function ExchangeTab({
             </button>
           </div>
           <small>
-            筆記: {importDraft.preview.newNotes} 篇 · 資料夾: {importDraft.preview.newFolders} 個 ·
-            附件: {importDraft.preview.assetCount} 個
+            筆記: {importDraft.preview.newNotes} 篇 · 檔案: {importDraft.preview.newFiles} 個 · 資料夾:{' '}
+            {importDraft.preview.newFolders} 個 · 原檔: {importDraft.preview.assetCount} 個
           </small>
           <small>
             ID 衝突: {importDraft.preview.idConflicts.length} · 同名衝突:{' '}

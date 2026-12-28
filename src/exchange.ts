@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
+import { rename, rm, writeFile } from 'node:fs/promises'
 import { LibraryStore } from './library.ts'
 import {
   USER_ACTOR,
@@ -6,13 +8,17 @@ import {
   blockRuns,
   canMove,
   entry,
+  entryAssets,
+  fileKind,
   label,
   normalize,
   runsToHtml,
   runsToText,
+  safeFileName,
   uid,
   type Actor,
   type AgentConfig,
+  type Asset,
   type AssetMeta,
   type Block,
   type Entry,
@@ -27,7 +33,7 @@ import {
   projectNoteForAgent,
   type ProjectedNote,
 } from './privacy.ts'
-import { createZip, parseZip, type ZipEntryInput } from './zip.ts'
+import { ZipReader, createZip, writeZip, type ZipFileInput } from './zip.ts'
 
 export type JsonExportBundle = {
   format: 'my-ehome-json'
@@ -37,19 +43,23 @@ export type JsonExportBundle = {
   assetsMeta: Record<string, AssetMeta>
 }
 
-export type ExportOutput = {
+export type ExportSummary = {
   format: ExportFormat
   mime: string
   filename: string
-  data: Buffer
   noteCount: number
+  fileCount: number
   assetCount: number
+  /** 原檔不在本機而無法放入 ZIP 的附件與檔案名稱。 */
+  missing: string[]
 }
+export type ExportOutput = ExportSummary & { data: Buffer }
 
 export type ParsedImportData = {
   format: ExportFormat
   items: Entry[]
-  assets: Map<string, { data: Buffer; meta: AssetMeta }>
+  /** 以檔案匯入時沒有 data，原檔由 stageAssets 串流寫入。 */
+  assets: Map<string, { data?: Buffer; meta: AssetMeta }>
   warnings: string[]
 }
 
@@ -65,8 +75,16 @@ function renderEntryMarkdown(n: Entry, allById: Map<string, Entry>): string {
     lines.push(`標籤: ${n.tags.map((t) => `#${t}`).join(' ')}`)
   }
   lines.push('')
+  if (n.file) {
+    if (n.description) lines.push(n.description, '')
+    lines.push(`${fileKind(n.file) === 'image' ? '!' : ''}[${n.file.name}](assets/${n.file.hash})`)
+  } else renderBlocks(n.blocks, allById, lines)
+  return lines.join('\n').trim() + '\n'
+}
+
+function renderBlocks(blocks: Block[], allById: Map<string, Entry>, lines: string[]) {
   let num = 0
-  for (const b of n.blocks) {
+  for (const b of blocks) {
     if (b.type !== 'number') num = 0
     const text = b.runs?.length ? runsToText(b.runs) : b.text
     const indent = '  '.repeat(b.depth || 0)
@@ -119,7 +137,7 @@ function renderEntryMarkdown(n: Entry, allById: Map<string, Entry>): string {
       }
       case 'embed': {
         const target = b.target ? allById.get(b.target) : undefined
-        const targetTitle = target ? label(target) : b.target || '來源已刪除'
+        const targetTitle = target ? label(target) : b.target || b.text || '來源已刪除'
         lines.push(`![[${targetTitle}]]`)
         break
       }
@@ -130,11 +148,7 @@ function renderEntryMarkdown(n: Entry, allById: Map<string, Entry>): string {
         lines.push(`📍 ${b.location?.name || text}${b.location?.address ? ` (${b.location.address})` : ''}`)
         break
       case 'columns':
-        for (const col of b.columns || []) {
-          for (const sub of col) {
-            lines.push(sub.runs?.length ? runsToText(sub.runs) : sub.text)
-          }
-        }
+        for (const col of b.columns || []) renderBlocks(col, allById, lines)
         break
       case 'image':
         lines.push(
@@ -157,7 +171,6 @@ function renderEntryMarkdown(n: Entry, allById: Map<string, Entry>): string {
         lines.push(text)
     }
   }
-  return lines.join('\n').trim() + '\n'
 }
 
 /**
@@ -172,7 +185,7 @@ function projectedBlockToSanitized(origBlocks: Block[], pb: ProjectedNote['block
   return {
     id: pb.id,
     type: pb.type,
-    text: pb.text ?? '',
+    text: pb.text ?? pb.placeholder ?? '',
     depth: pb.depth,
     ...(pb.checked !== undefined ? { checked: pb.checked } : {}),
     ...(pb.cells ? { cells: pb.cells } : {}),
@@ -226,6 +239,10 @@ function projectedToSanitizedEntry(src: Entry, proj: ProjectedNote): Entry {
     ...(proj.pageMeta ? { pageMeta: structuredClone(proj.pageMeta) } : {}),
     revision: proj.revision,
     blocks: safeBlocks,
+    ...(proj.file
+      ? { file: { hash: proj.file.id, name: proj.file.name, mime: proj.file.mime, size: proj.file.size } }
+      : {}),
+    ...(proj.description ? { description: proj.description } : {}),
   }
 }
 
@@ -266,109 +283,125 @@ export function selectEntriesForExport(
   return out
 }
 
-export function buildExport(
-  store: LibraryStore,
-  entries: Entry[],
-  format: ExportFormat,
-): ExportOutput {
-  const byId = new Map(entries.map((e) => [e.id, e]))
-  const notesOnly = entries.filter((e) => !e.folder)
-  const timestamp = new Date().toISOString().slice(0, 10)
+type ExportPlan = ExportSummary & { text?: string; zip?: ZipFileInput[] }
 
-  // Collect only assets actually referenced by the (already authorized/projected) entries.
-  // For unauthorized Agents, projectedToSanitizedEntry already stripped `b.asset` on private blocks.
-  const referencedAssets = new Map<string, AssetMeta>()
-  const collectAssets = (bs: Block[]) => {
-    for (const b of bs) {
-      if (b.asset) {
-        const meta = store.getAssetMeta(b.asset.hash) || {
-          hash: b.asset.hash,
-          name: b.asset.name,
-          mime: b.asset.mime,
-          size: b.asset.size ?? 0,
-        }
-        referencedAssets.set(b.asset.hash, meta)
-      }
-      if (b.columns) {
-        for (const col of b.columns) collectAssets(col)
-      }
-    }
-  }
-  for (const n of notesOnly) {
-    collectAssets(n.blocks)
-  }
+function planExport(store: LibraryStore, entries: Entry[], format: ExportFormat): ExportPlan {
+  const byId = new Map(entries.map((e) => [e.id, e]))
+  const contents = entries.filter((e) => !e.folder)
+  const fileCount = contents.filter((e) => e.file).length
+  const date = new Date().toISOString().slice(0, 10)
+  const summary = { format, noteCount: contents.length - fileCount, fileCount, assetCount: 0, missing: [] }
+
+  // 只收錄已通過授權投影的項目所使用的原檔。名稱取自項目本身，
+  // 因為共用的原檔資訊可能帶有其他私密項目的檔名。
+  const referenced = new Map<string, AssetMeta>()
+  for (const n of contents)
+    for (const a of entryAssets(n))
+      if (!referenced.has(a.hash))
+        referenced.set(a.hash, {
+          hash: a.hash,
+          name: a.name,
+          mime: a.mime,
+          size: a.size ?? store.getAssetMeta(a.hash)?.size ?? 0,
+        })
 
   if (format === 'markdown') {
-    const sections = notesOnly.map((n) => renderEntryMarkdown(n, byId))
-    const md = sections.join('\n---\n\n')
     return {
-      format,
+      ...summary,
       mime: 'text/markdown; charset=utf-8',
-      filename: `my-ehome-${timestamp}.md`,
-      data: Buffer.from(md, 'utf8'),
-      noteCount: notesOnly.length,
-      assetCount: 0,
+      filename: `my-ehome-${date}.md`,
+      text: contents.map((n) => renderEntryMarkdown(n, byId)).join('\n---\n\n'),
     }
   }
 
-  const jsonBundle: JsonExportBundle = {
+  const bundle: JsonExportBundle = {
     format: 'my-ehome-json',
     schemaVersion: 1,
     exportedAt: Date.now(),
     items: entries,
-    assetsMeta: Object.fromEntries(referencedAssets.entries()),
+    assetsMeta: Object.fromEntries(referenced),
   }
-
   if (format === 'json') {
     return {
-      format,
+      ...summary,
       mime: 'application/json; charset=utf-8',
-      filename: `my-ehome-${timestamp}.json`,
-      data: Buffer.from(JSON.stringify(jsonBundle, null, 2), 'utf8'),
-      noteCount: notesOnly.length,
-      assetCount: referencedAssets.size,
+      filename: `my-ehome-${date}.json`,
+      text: JSON.stringify(bundle, null, 2),
+      assetCount: referenced.size,
     }
   }
 
-  // ZIP format: includes library.json, readable notes/*.md, assets/<hash>, and manifest.json
-  const zipEntries: ZipEntryInput[] = []
-  const bundledAssets: AssetMeta[] = []
-
-  for (const [hash, meta] of referencedAssets) {
-    const bytes = store.readAssetBytes(hash)
-    if (bytes) {
-      zipEntries.push({ name: `assets/${hash}`, data: bytes })
-      bundledAssets.push({ ...meta, size: bytes.length })
-    }
-  }
-
-  for (const n of notesOnly) {
-    const fname = `${sanitizeFilename(label(n))}-${n.id.slice(0, 8)}.md`
-    zipEntries.push({
-      name: `notes/${fname}`,
-      data: renderEntryMarkdown(n, byId),
-    })
-  }
-
+  // ZIP: manifest.json、library.json、assets/<hash> 與可讀的 notes/*.md
+  const all = [...referenced.values()]
+  const bundled = all.filter((a) => store.hasAssetFile(a.hash))
+  const missing = all.filter((a) => !store.hasAssetFile(a.hash))
   const manifest = {
     format: 'my-ehome-zip',
     schemaVersion: 1,
-    exportedAt: jsonBundle.exportedAt,
-    noteCount: notesOnly.length,
-    folderCount: entries.filter((e) => e.folder).length,
-    assets: bundledAssets,
+    exportedAt: bundle.exportedAt,
+    noteCount: summary.noteCount,
+    fileCount,
+    folderCount: entries.length - contents.length,
+    assets: bundled,
+    missing,
   }
-  zipEntries.unshift({ name: 'manifest.json', data: JSON.stringify(manifest, null, 2) })
-  zipEntries.splice(1, 0, { name: 'library.json', data: JSON.stringify(jsonBundle, null, 2) })
-
   return {
-    format: 'zip',
+    ...summary,
     mime: 'application/zip',
-    filename: `my-ehome-${timestamp}.zip`,
-    data: createZip(zipEntries),
-    noteCount: notesOnly.length,
-    assetCount: bundledAssets.length,
+    filename: `my-ehome-${date}.zip`,
+    assetCount: bundled.length,
+    missing: missing.map((a) => a.name),
+    zip: [
+      { name: 'manifest.json', data: JSON.stringify(manifest, null, 2) },
+      { name: 'library.json', data: JSON.stringify(bundle, null, 2) },
+      ...bundled.map((a) => ({ name: `assets/${a.hash}`, path: store.asset(a.hash) })),
+      ...contents.map((n) => ({
+        name: `notes/${sanitizeFilename(label(n))}-${n.id.slice(0, 8)}.md`,
+        data: renderEntryMarkdown(n, byId),
+      })),
+    ],
   }
+}
+
+/** 在記憶體中產生匯出內容。maxAssetBytes 限制可放入記憶體的原檔總量。 */
+export function buildExport(
+  store: LibraryStore,
+  entries: Entry[],
+  format: ExportFormat,
+  maxAssetBytes = Infinity,
+): ExportOutput {
+  const { text, zip, ...summary } = planExport(store, entries, format)
+  if (!zip) return { ...summary, data: Buffer.from(text || '', 'utf8') }
+  const paths = zip.flatMap((z) => ('path' in z ? [z.path] : []))
+  if (maxAssetBytes < Infinity && paths.reduce((sum, path) => sum + statSync(path).size, 0) > maxAssetBytes) {
+    throw new CoreError(413, 'EXPORT_TOO_LARGE', '匯出內容過大，請以 raw 模式下載或減少筆記')
+  }
+  return {
+    ...summary,
+    data: createZip(zip.map((z) => ('path' in z ? { name: z.name, data: readFileSync(z.path) } : z))),
+  }
+}
+
+/** 直接寫入檔案，原檔以串流複製，不受記憶體大小限制。 */
+export async function exportToFile(
+  store: LibraryStore,
+  entries: Entry[],
+  format: ExportFormat,
+  dest: string,
+): Promise<ExportSummary> {
+  const { text, zip, ...summary } = planExport(store, entries, format)
+  if (zip) await writeZip(dest, zip)
+  else {
+    const tmp = `${dest}.tmp`
+    try {
+      await writeFile(tmp, text || '')
+      await rename(tmp, dest)
+    } catch (err) {
+      await rm(tmp, { force: true })
+      throw err
+    }
+  }
+  return summary
 }
 
 /**
@@ -520,7 +553,7 @@ export function parseImportPayload(
   filenameHint?: string,
 ): ParsedImportData {
   const warnings: string[] = []
-  const assets = new Map<string, { data: Buffer; meta: AssetMeta }>()
+  const assets: ParsedImportData['assets'] = new Map()
 
   if (format === 'markdown') {
     const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8')
@@ -563,73 +596,136 @@ export function parseImportPayload(
     return { format, items, assets, warnings }
   }
 
-  // ZIP format
-  const buf = typeof rawData === 'string' ? Buffer.from(rawData, 'base64') : rawData
-  let zipItems
+  const zip = openZip(typeof rawData === 'string' ? Buffer.from(rawData, 'base64') : rawData)
+  return zipFormat(() => parseZipPackage(zip, true))
+}
+
+function zipFormat<T>(run: () => T): T {
   try {
-    zipItems = parseZip(buf)
+    return run()
   } catch (err) {
+    if (err instanceof CoreError) throw err
     throw new CoreError(
       422,
       'INVALID_IMPORT_ZIP',
       `無法解析 ZIP 檔案: ${err instanceof Error ? err.message : String(err)}`,
     )
   }
+}
 
-  const byName = new Map(zipItems.map((z) => [z.name, z.data]))
-  let manifestAssets: Record<string, AssetMeta> = {}
-  const manifestBuf = byName.get('manifest.json')
-  if (manifestBuf) {
+const openZip = (source: string | Buffer) => zipFormat(() => new ZipReader(source))
+
+function parseZipPackage(zip: ZipReader, withData: boolean): ParsedImportData {
+  const warnings: string[] = []
+  const assets: ParsedImportData['assets'] = new Map()
+  const byName = new Map(zip.entries.map((z) => [z.name, z]))
+  const known = new Map<string, AssetMeta>()
+  const manifest = byName.get('manifest.json')
+  if (manifest) {
     try {
-      const m = JSON.parse(manifestBuf.toString('utf8')) as { assets?: AssetMeta[] }
-      for (const a of m.assets || []) manifestAssets[a.hash] = a
+      const m = JSON.parse(zip.read(manifest).toString('utf8')) as { assets?: AssetMeta[] }
+      for (const a of m.assets || []) known.set(a.hash, a)
     } catch {
       warnings.push('ZIP manifest.json 解析失敗，改由檔案內容推導附件資訊')
     }
   }
 
-  // Extract assets/*
-  for (const z of zipItems) {
-    if (z.name.startsWith('assets/')) {
-      const hash = z.name.slice('assets/'.length)
-      if (!/^[0-9a-f]{64}$/.test(hash)) continue
-      const actual = createHash('sha256').update(z.data).digest('hex')
-      if (actual !== hash) {
-        warnings.push(`附件 ${hash.slice(0, 12)} 雜湊校驗失敗，已略過`)
-        continue
-      }
-      const meta = manifestAssets[hash] || {
-        hash,
-        name: hash.slice(0, 12),
-        mime: 'application/octet-stream',
-        size: z.data.length,
-      }
-      assets.set(hash, { data: z.data, meta: { ...meta, size: z.data.length } })
+  for (const z of zip.entries) {
+    const hash = z.name.startsWith('assets/') ? z.name.slice('assets/'.length) : ''
+    if (!HASH.test(hash)) continue
+    const data = withData ? zip.read(z) : undefined
+    if (data && createHash('sha256').update(data).digest('hex') !== hash) {
+      warnings.push(`附件 ${hash.slice(0, 12)} 雜湊校驗失敗，已略過`)
+      continue
     }
+    const meta = known.get(hash)
+    assets.set(hash, {
+      data,
+      meta: {
+        hash,
+        name: safeFileName(String(meta?.name || hash.slice(0, 12))),
+        mime: String(meta?.mime || 'application/octet-stream'),
+        size: z.size,
+      },
+    })
   }
 
-  let items: Entry[] = []
-  const libBuf = byName.get('library.json')
-  if (libBuf) {
-    const parsedJson = parseImportPayload('json', libBuf)
-    items = parsedJson.items
-    warnings.push(...parsedJson.warnings)
+  const items: Entry[] = []
+  const library = byName.get('library.json')
+  if (library) {
+    const parsed = parseImportPayload('json', zip.read(library))
+    items.push(...parsed.items)
+    warnings.push(...parsed.warnings)
   } else {
-    // Fallback: import all .md files inside the ZIP
-    for (const z of zipItems) {
-      if (z.name.toLowerCase().endsWith('.md')) {
-        const base = z.name.split('/').pop() || 'note.md'
-        items.push(...parseMarkdownToEntries(z.data.toString('utf8'), base.replace(/\.md$/i, '')))
-      }
+    for (const z of zip.entries) {
+      if (!z.name.toLowerCase().endsWith('.md')) continue
+      const base = z.name.split('/').pop() || 'note.md'
+      items.push(...parseMarkdownToEntries(zip.read(z).toString('utf8'), base.replace(/\.md$/i, '')))
     }
   }
   return { format: 'zip', items, assets, warnings }
 }
 
+/** 由檔案匯入。預覽只讀取 ZIP 索引與筆記內容，原檔在 stage 才串流寫入並校驗。 */
+export async function withImportFile<T>(
+  store: LibraryStore,
+  format: ExportFormat,
+  path: string,
+  filename: string | undefined,
+  use: (parsed: ParsedImportData, stage: () => Promise<void>) => T | Promise<T>,
+): Promise<T> {
+  if (format !== 'zip') return use(parseImportPayload(format, readFileSync(path), filename), async () => {})
+  const zip = openZip(path)
+  try {
+    const parsed = zipFormat(() => parseZipPackage(zip, false))
+    return await use(parsed, () => stageAssets(store, zip, parsed))
+  } finally {
+    zip.close()
+  }
+}
+
+async function stageAssets(store: LibraryStore, zip: ZipReader, parsed: ParsedImportData) {
+  const byName = new Map(zip.entries.map((z) => [z.name, z]))
+  for (const [hash, { meta }] of [...parsed.assets]) {
+    const z = byName.get(`assets/${hash}`)!
+    try {
+      // 即使本機已有相同雜湊也要校驗，否則只憑雜湊就能取得他人的原檔
+      await store.addStream(meta.name, zip.stream(z), z.size, hash)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOSPC') throw err
+      parsed.assets.delete(hash)
+      parsed.warnings.push(`「${meta.name}」內容校驗失敗，已略過`)
+    }
+  }
+}
+
+const HASH = /^[0-9a-f]{64}$/
+
+function cleanAsset(store: LibraryStore, raw: unknown): Asset | undefined {
+  const a = raw as Asset | undefined
+  if (!a || typeof a !== 'object' || !HASH.test(String(a.hash))) return undefined
+  const name = safeFileName(String(a.name || a.hash.slice(0, 12)))
+  const local = store.hasAssetFile(a.hash)
+  return {
+    hash: a.hash,
+    name,
+    mime: String(a.mime || (local ? store.sniffAsset(a.hash, name) : 'application/octet-stream')),
+    ...(typeof a.size === 'number' ? { size: a.size } : {}),
+  }
+}
+
+/** 套用到區塊與分欄內的所有區塊。 */
+const mapBlocks = (blocks: Block[], fn: (b: Block) => Block): Block[] =>
+  blocks.map((b) => {
+    const out = fn(b)
+    return out.columns ? { ...out, columns: out.columns.map((c) => mapBlocks(c, fn)) } : out
+  })
+
 export function previewImport(
   store: LibraryStore,
   existingItems: Entry[],
   parsed: ParsedImportData,
+  usable: (hash: string) => boolean = (hash) => store.hasAssetFile(hash),
 ): ImportPreview {
   const existingById = new Map(existingItems.map((e) => [e.id, e]))
   const incomingIds = new Set(parsed.items.map((e) => e.id))
@@ -661,31 +757,22 @@ export function previewImport(
       }
     }
 
-    for (const b of inc.blocks) {
-      if (b.asset) {
-        if (!parsed.assets.has(b.asset.hash) && !store.hasAssetFile(b.asset.hash)) {
-          missingRefs.push({
-            noteTitle: incTitle,
-            kind: 'asset',
-            target: b.asset.name || b.asset.hash.slice(0, 12),
-          })
-        }
-      }
-      if (b.type === 'link' && b.target) {
-        if (!existingById.has(b.target) && !incomingIds.has(b.target)) {
-          missingRefs.push({
-            noteTitle: incTitle,
-            kind: 'link',
-            target: b.target,
-          })
-        }
-      }
+    for (const a of entryAssets(inc)) {
+      const hash = String(a.hash)
+      if (!parsed.assets.has(hash) && !usable(hash))
+        missingRefs.push({ noteTitle: incTitle, kind: 'asset', target: a.name || hash.slice(0, 12) })
     }
+    mapBlocks(inc.blocks, (b) => {
+      if ((b.type === 'link' || b.type === 'embed') && b.target && !existingById.has(b.target) && !incomingIds.has(b.target))
+        missingRefs.push({ noteTitle: incTitle, kind: 'link', target: b.target })
+      return b
+    })
   }
 
   return {
     format: parsed.format,
-    newNotes: parsed.items.filter((e) => !e.folder).length,
+    newNotes: parsed.items.filter((e) => !e.folder && !e.file).length,
+    newFiles: parsed.items.filter((e) => !e.folder && e.file).length,
     newFolders: parsed.items.filter((e) => e.folder).length,
     assetCount: parsed.assets.size,
     idConflicts,
@@ -701,22 +788,31 @@ export function applyImport(
   parsed: ParsedImportData,
   policy: ImportConflictPolicy,
   actor: Actor,
-  opts?: { targetFolderId?: string; allowPrivate?: boolean },
+  opts?: {
+    targetFolderId?: string
+    allowPrivate?: boolean
+    /** 未附在匯入內容中的原檔是否可用。提供時，不可用的引用一律移除。 */
+    usable?: (hash: string) => boolean
+    /** 匯入者可見的既有項目，用來判斷可否作為歸屬。 */
+    visible?: (n: Entry) => boolean
+  },
 ): { nextItems: Entry[]; result: ImportResult } {
   const warnings = [...parsed.warnings]
   let importedAssets = 0
 
   // 1. Verify and persist all assets from the package
   for (const [hash, { data, meta }] of parsed.assets) {
-    store.writeVerifiedAsset(hash, data, meta)
+    if (data) store.writeVerifiedAsset(hash, data, meta)
     importedAssets++
   }
 
   const nextItems = existingItems.map((e) => structuredClone(e))
-  const existingIds = new Set(nextItems.map((e) => e.id))
+  const existingById = new Map(nextItems.map((e) => [e.id, e]))
+  const usable = (hash: string) => !opts?.usable || parsed.assets.has(hash) || opts.usable(hash)
   const renamedIds: Record<string, string> = {}
 
   let importedNotes = 0
+  let importedFiles = 0
   let importedFolders = 0
   let skipped = 0
   let overwritten = 0
@@ -732,32 +828,64 @@ export function applyImport(
         warnings.push(`略過私密筆記「${label(item)}」（無建立私密權限）`)
         continue
       }
-      item.blocks = item.blocks.map((b) => ({
+      item.blocks = mapBlocks(item.blocks, (b) => ({
         ...b,
         private: false,
         runs: b.runs?.map((r) => ({ text: r.text, ...(r.marks ? { marks: r.marks } : {}) })),
       }))
     }
 
-    const hasConflict = existingIds.has(item.id)
-    if (hasConflict) {
+    delete item.purgedContent
+    if (item.folder || !item.file) {
+      delete item.file
+      delete item.description
+    } else {
+      const file = cleanAsset(store, item.file)
+      if (!file || !usable(file.hash)) {
+        skipped++
+        warnings.push(`略過檔案「${label(item)}」（匯入內容沒有附上原檔）`)
+        continue
+      }
+      item.file = file
+      item.blocks = []
+      if (item.description !== undefined) item.description = String(item.description)
+    }
+    item.blocks = mapBlocks(item.blocks, (b) => {
+      if (!b.asset) return b
+      const { asset: raw, ...rest } = b
+      const asset = cleanAsset(store, raw)
+      if (asset && usable(asset.hash)) return { ...rest, asset }
+      warnings.push(`「${label(item)}」的附件「${raw.name}」沒有附上原檔，已移除`)
+      return rest
+    })
+
+    const existing = existingById.get(item.id)
+    if (existing) {
       if (policy === 'skip') {
         skipped++
         continue
       }
-      if (policy === 'keep_both') {
+      if (policy === 'overwrite' && existing.file && existing.locked) {
+        skipped++
+        warnings.push(`檔案「${label(existing)}」已鎖定，未覆蓋`)
+        continue
+      }
+      // 檔案、筆記與資料夾不能互相取代
+      const sameKind = Boolean(existing.file) === Boolean(item.file) && existing.folder === Boolean(item.folder)
+      if (policy === 'keep_both' || !sameKind) {
         const newId = uid()
         renamedIds[item.id] = newId
         item.id = newId
       } else if (policy === 'overwrite') {
         overwritten++
+        if (existing.purgedContent) item.purgedContent = existing.purgedContent
       }
     }
     accepted.push(item)
   }
 
   // Second pass: remap parent and link targets if IDs were renamed, sanitize blocks & timestamps
-  const acceptedIdSet = new Set(accepted.map((a) => a.id))
+  const acceptedById = new Map(accepted.map((a) => [a.id, a]))
   const now = Date.now()
 
   for (const item of accepted) {
@@ -767,19 +895,22 @@ export function applyImport(
     if (opts?.targetFolderId && !item.parent) {
       item.parent = opts.targetFolderId
     }
-    const parentValid =
-      !item.parent ||
-      acceptedIdSet.has(item.parent) ||
-      nextItems.some((e) => e.id === item.parent && !e.deletedAt)
-    if (!parentValid) {
+    const existingParent = existingById.get(item.parent)
+    const parent =
+      acceptedById.get(item.parent) ||
+      (existingParent && !existingParent.deletedAt && (!opts?.visible || opts.visible(existingParent))
+        ? existingParent
+        : undefined)
+    const holds = parent && !parent.file && (parent.folder || (!item.folder && !item.file))
+    if (item.parent && !holds) {
       warnings.push(`「${label(item)}」的原歸屬不存在，已移至根目錄`)
       item.parent = opts?.targetFolderId || ''
     }
 
-    item.blocks = item.folder
+    item.blocks = item.folder || item.file
       ? []
       : normalize(
-          item.blocks.map((b) => {
+          mapBlocks(item.blocks, (b) => {
             const runs = blockRuns(b)
             return {
               ...b,
@@ -802,6 +933,7 @@ export function applyImport(
     } else {
       nextItems.push(item)
       if (item.folder) importedFolders++
+      else if (item.file) importedFiles++
       else importedNotes++
     }
   }
@@ -818,6 +950,7 @@ export function applyImport(
     nextItems,
     result: {
       importedNotes,
+      importedFiles,
       importedFolders,
       importedAssets,
       skipped,

@@ -1125,6 +1125,7 @@ export type ImportConflictPolicy = 'keep_both' | 'skip' | 'overwrite'
 export type ImportPreview = {
   format: ExportFormat
   newNotes: number
+  newFiles: number
   newFolders: number
   assetCount: number
   idConflicts: Array<{ id: string; incomingTitle: string; existingTitle: string }>
@@ -1135,6 +1136,7 @@ export type ImportPreview = {
 
 export type ImportResult = {
   importedNotes: number
+  importedFiles: number
   importedFolders: number
   importedAssets: number
   skipped: number

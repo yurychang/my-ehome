@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import {
   apiRequest,
@@ -10,6 +10,7 @@ import {
   readCoreState,
   saveCliToken,
   stopCoreDaemon,
+  streamRequest,
 } from './client.ts'
 
 // Exit codes per docs/api/cli.md:
@@ -86,6 +87,10 @@ function printHelp(topic?: string) {
   folder list|create|rename|delete            資料夾操作
   tag list|rename|delete                      標籤操作
   asset upload|info|download                  附件操作
+  file add <FILE> [--folder ID] [--title T] [--description D] [--tags a,b] [--private]
+                                              放入獨立檔案
+  file replace <FILE_ID> <FILE> [--revision R]
+                                              取代檔案內容並保留嵌入
   revision list|read|restore                  版本歷史與還原
   batch apply|status|undo                     批次預覽、執行與復原
   export <markdown|json|zip> [--out FILE]     依授權投影匯出筆記
@@ -383,26 +388,51 @@ async function run() {
           process.stderr.write('請指定要上傳的檔案路徑。\n')
           process.exit(2)
         }
-        const bytes = readFileSync(filePath)
-        res = await apiRequest(baseUrl, token, 'POST', '/api/v1/assets', {
-          body: { name: basename(filePath), dataBase64: bytes.toString('base64') },
-        })
+        res = await streamRequest(baseUrl, token, 'POST', '/api/v1/assets', { file: filePath })
       } else if (sub === 'info') {
         res = await apiRequest(baseUrl, token, 'GET', `/api/v1/assets/${encodeURIComponent(positionals[2] || '')}`)
       } else if (sub === 'download') {
         const assetId = positionals[2] || ''
         const dest = positionals[3] || typeof flags.out === 'string' ? String(positionals[3] || flags.out) : ''
-        res = await apiRequest(baseUrl, token, 'GET', `/api/v1/assets/${encodeURIComponent(assetId)}/content`, {
-          rawResponse: true,
+        res = await streamRequest(baseUrl, token, 'GET', `/api/v1/assets/${encodeURIComponent(assetId)}/content`, {
+          out: dest || process.stdout,
         })
-        if (res.ok && res.buffer) {
-          if (dest) writeFileSync(dest, res.buffer)
-          else process.stdout.write(res.buffer)
-          process.exit(0)
-        }
+        if (res.ok) process.exit(0)
       } else {
         printHelp('asset')
         process.exit(2)
+      }
+    } else if (cmd === 'file') {
+      const sub = positionals[1]
+      const filePath = sub === 'add' ? positionals[2] : positionals[3]
+      if ((sub !== 'add' && sub !== 'replace') || !filePath) {
+        printHelp('file')
+        process.exit(2)
+      }
+      res = await streamRequest(baseUrl, token, 'POST', '/api/v1/assets', { file: filePath })
+      if (res.ok) {
+        const body = { assetId: (res.data as { id: string }).id, name: basename(filePath) }
+        const text = (key: string) => (typeof flags[key] === 'string' ? String(flags[key]) : undefined)
+        res =
+          sub === 'add'
+            ? await apiRequest(baseUrl, token, 'POST', '/api/v1/files', {
+                headers,
+                body: {
+                  ...body,
+                  parent: text('folder'),
+                  title: text('title'),
+                  description: text('description'),
+                  tags: text('tags')
+                    ?.split(',')
+                    .map((t) => t.trim())
+                    .filter(Boolean),
+                  private: Boolean(flags.private),
+                },
+              })
+            : await apiRequest(baseUrl, token, 'PUT', `/api/v1/files/${encodeURIComponent(positionals[2])}/content`, {
+                headers,
+                body,
+              })
       }
     } else if (cmd === 'revision') {
       const sub = positionals[1]
@@ -456,41 +486,48 @@ async function run() {
               .map((s) => s.trim())
               .filter(Boolean)
           : undefined
-      res = await apiRequest(baseUrl, token, 'POST', '/api/v1/exports', {
-        body: { format: fmt, noteIds, includeTrash: Boolean(flags['include-trash']) },
-      })
-      if (res.ok && typeof flags.out === 'string') {
-        const d = res.data as { dataBase64?: string; filename?: string; noteCount?: number; assetCount?: number }
-        if (d.dataBase64) {
-          writeFileSync(flags.out, Buffer.from(d.dataBase64, 'base64'))
+      const body = { format: fmt, noteIds, includeTrash: Boolean(flags['include-trash']) }
+      if (typeof flags.out === 'string') {
+        const got = await streamRequest(baseUrl, token, 'POST', '/api/v1/exports', {
+          body: { ...body, raw: true },
+          out: flags.out,
+        })
+        res = got
+        if (got.ok) {
+          const count = (key: string) => Number(got.headers[`x-${key}-count`]) || 0
+          out(
+            {
+              ok: true,
+              out: flags.out,
+              format: fmt,
+              noteCount: count('note'),
+              fileCount: count('file'),
+              assetCount: count('asset'),
+              missingCount: count('missing'),
+            },
+            asJson,
+          )
+          process.exit(0)
         }
-        out({ ok: true, out: flags.out, format: fmt, noteCount: d.noteCount, assetCount: d.assetCount }, asJson)
-        process.exit(0)
-      }
+      } else res = await apiRequest(baseUrl, token, 'POST', '/api/v1/exports', { body })
     } else if (cmd === 'import') {
       const fmt = positionals[1] || 'json'
       const filePath = positionals[2]
-      let dataBase64: string
-      let filename: string | undefined
+      const policy = typeof flags.policy === 'string' ? flags.policy : 'keep_both'
+      const targetFolderId = typeof flags.folder === 'string' ? flags.folder : undefined
+      const dryRun = Boolean(flags['dry-run'])
       if (filePath === '-' || flags.stdin) {
-        dataBase64 = Buffer.from(await readStdinText(), 'utf8').toString('base64')
+        res = await apiRequest(baseUrl, token, 'POST', '/api/v1/imports', {
+          body: { format: fmt, content: await readStdinText(), policy, targetFolderId, dryRun },
+        })
       } else if (filePath) {
-        dataBase64 = readFileSync(filePath).toString('base64')
-        filename = basename(filePath)
+        const query = new URLSearchParams({ format: fmt, policy, dryRun: String(dryRun) })
+        if (targetFolderId) query.set('targetFolderId', targetFolderId)
+        res = await streamRequest(baseUrl, token, 'POST', `/api/v1/imports?${query}`, { file: filePath })
       } else {
         process.stderr.write('請指定要匯入的檔案路徑或使用 --stdin。\n')
         process.exit(2)
       }
-      res = await apiRequest(baseUrl, token, 'POST', '/api/v1/imports', {
-        body: {
-          format: fmt,
-          dataBase64,
-          policy: typeof flags.policy === 'string' ? flags.policy : 'keep_both',
-          targetFolderId: typeof flags.folder === 'string' ? flags.folder : undefined,
-          dryRun: Boolean(flags['dry-run']),
-          filename,
-        },
-      })
     } else {
       process.stderr.write(`未知命令: ${cmd}\n`)
       process.exit(2)

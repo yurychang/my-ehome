@@ -137,6 +137,41 @@ const TOOLS = [
     },
   },
   {
+    name: 'create_file',
+    description:
+      '[寫入] 將已上傳的 asset_id 放成獨立檔案，不必附在筆記中（需 createNote 權限；private 另需 createPrivate）。同位置已有相同內容時回傳 DUPLICATE_FILE。',
+    inputSchema: {
+      type: 'object',
+      required: ['asset_id'],
+      properties: {
+        asset_id: { type: 'string', description: 'upload_asset 回傳的 id' },
+        name: { type: 'string', description: '含副檔名的檔名' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        parent: { type: 'string', description: '資料夾 ID，省略時放在根目錄' },
+        tags: { type: 'array', items: { type: 'string' } },
+        private: { type: 'boolean' },
+        idempotency_key: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'replace_file',
+    description:
+      '[寫入] 以已上傳的 asset_id 取代獨立檔案的內容，保留識別碼、嵌入與歷史（需編輯權限，已鎖定的檔案無法取代）。',
+    inputSchema: {
+      type: 'object',
+      required: ['file_id', 'asset_id'],
+      properties: {
+        file_id: { type: 'string' },
+        asset_id: { type: 'string' },
+        name: { type: 'string', description: '含副檔名的新檔名' },
+        revision: { type: 'string', description: '預期修訂版本' },
+        idempotency_key: { type: 'string' },
+      },
+    },
+  },
+  {
     name: 'attach_asset',
     description: '[寫入] 將已上傳附件附加至筆記區塊（需編輯權限；設為私密另需 createPrivate）。',
     inputSchema: {
@@ -391,6 +426,29 @@ async function callTool(name: string, args: Record<string, unknown>) {
       res = await apiRequest(baseUrl, token, 'POST', '/api/v1/assets', {
         body: { name: args.name, dataBase64: args.data_base64 },
       })
+      break
+    case 'create_file':
+      res = await apiRequest(baseUrl, token, 'POST', '/api/v1/files', {
+        headers,
+        body: {
+          assetId: args.asset_id,
+          name: args.name,
+          title: args.title,
+          description: args.description,
+          parent: args.parent,
+          tags: args.tags,
+          private: args.private,
+        },
+      })
+      break
+    case 'replace_file':
+      res = await apiRequest(
+        baseUrl,
+        token,
+        'PUT',
+        `/api/v1/files/${encodeURIComponent(String(args.file_id))}/content`,
+        { headers, body: { assetId: args.asset_id, name: args.name } },
+      )
       break
     case 'attach_asset': {
       const blockPayload = {

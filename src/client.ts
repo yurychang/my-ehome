@@ -1,5 +1,18 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { request, type IncomingHttpHeaders, type IncomingMessage } from 'node:http'
+import { basename, join, resolve } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 
@@ -226,4 +239,52 @@ export async function apiRequest(
     } catch {}
   }
   return { status: res.status, ok: res.ok, data, contentType: ct }
+}
+
+/** 以串流傳送或接收檔案，不經過記憶體，也不受 fetch 的五分鐘回應逾時限制。 */
+export async function streamRequest(
+  baseUrl: string,
+  token: string | undefined,
+  method: string,
+  path: string,
+  opts: { file?: string; body?: unknown; headers?: Record<string, string>; out?: string | NodeJS.WritableStream },
+): Promise<{ status: number; ok: boolean; data: unknown; headers: IncomingHttpHeaders }> {
+  const headers: Record<string, string | number> = { ...opts.headers }
+  if (token) headers.authorization = `Bearer ${token}`
+  if (opts.file) {
+    headers['content-type'] = 'application/octet-stream'
+    headers['content-length'] = statSync(opts.file).size
+    headers['x-filename'] = encodeURIComponent(basename(opts.file))
+  } else if (opts.body !== undefined) headers['content-type'] = 'application/json'
+  const res = await new Promise<IncomingMessage>((resolve, reject) => {
+    const req = request(`${baseUrl}${path}`, { method, headers }, resolve)
+    req.on('error', reject)
+    if (opts.file) createReadStream(opts.file).on('error', (err) => req.destroy(err)).pipe(req)
+    else req.end(opts.body === undefined ? undefined : JSON.stringify(opts.body))
+  })
+  const status = res.statusCode || 0
+  const ok = status >= 200 && status < 300
+  if (ok && typeof opts.out === 'string') {
+    const tmp = `${opts.out}.tmp`
+    try {
+      await pipeline(res, createWriteStream(tmp))
+      renameSync(tmp, opts.out)
+    } catch (err) {
+      rmSync(tmp, { force: true })
+      throw err
+    }
+    return { status, ok, data: null, headers: res.headers }
+  }
+  if (ok && opts.out) {
+    await pipeline(res, opts.out as NodeJS.WritableStream, { end: false })
+    return { status, ok, data: null, headers: res.headers }
+  }
+  const chunks: Buffer[] = []
+  for await (const chunk of res) chunks.push(chunk as Buffer)
+  const text = Buffer.concat(chunks).toString('utf8')
+  let data: unknown = text
+  try {
+    data = JSON.parse(text)
+  } catch {}
+  return { status, ok, data, headers: res.headers }
 }

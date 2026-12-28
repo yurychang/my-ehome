@@ -292,9 +292,13 @@ export class LibraryStore {
   }
 
   /** 邊接收邊寫入並計算雜湊，記憶體用量不隨檔案大小增加。 */
-  async addStream(name: string, source: Readable, size = 0): Promise<Asset> {
+  async addStream(name: string, source: Readable, size = 0, expected?: string): Promise<Asset> {
+    const full = () => Object.assign(Error('磁碟空間不足，無法放入檔案'), { code: 'ENOSPC' })
     const free = await statfs(this.dir)
-    if (size > free.bavail * free.bsize) throw Error('磁碟空間不足，無法放入檔案')
+    if (size > free.bavail * free.bsize) {
+      source.destroy()
+      throw full()
+    }
     const tmp = this.incomingPath()
     const hash = createHash('sha256')
     try {
@@ -309,6 +313,7 @@ export class LibraryStore {
         createWriteStream(tmp, { flush: true }),
       )
       const digest = hash.digest('hex')
+      if (expected && digest !== expected) throw Error('附件內容校驗失敗')
       const existing = this.assetsMeta[digest]
       const meta = this.adoptAsset(tmp, digest, { name })
       const asset = { hash: digest, name: meta.name, mime: this.sniffAsset(digest, name), size: meta.size }
@@ -316,7 +321,7 @@ export class LibraryStore {
       return asset
     } catch (err) {
       rmSync(tmp, { force: true })
-      if ((err as NodeJS.ErrnoException).code === 'ENOSPC') throw Error('磁碟空間不足，無法放入檔案')
+      if ((err as NodeJS.ErrnoException).code === 'ENOSPC') throw full()
       throw err
     }
   }

@@ -1,6 +1,6 @@
 import { _electron } from 'playwright-core'
 import electron from 'electron'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 
@@ -221,7 +221,27 @@ try {
   await node('筆記附件.txt').waitFor()
   assert.equal(await attached.count(), 1)
   await clip('files-tree')
-  console.log('獨立檔案: 放入、預覽、開啟、嵌入、取代、歷史、垃圾桶與附件轉存驗證全部通過')
+
+  // 匯出 ZIP 後再匯入。缺少的原檔要列出來
+  const zip = join(dir, 'out.zip')
+  await app.evaluate(({ dialog }, path) => {
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: path })
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+  }, zip)
+  const lost = items().find((n) => n.file && !n.deletedAt)
+  rmSync(join(libDir, 'assets', lost.file.hash))
+  await w.locator('button.wide', { hasText: '設定' }).click()
+  await w.locator('.wideDialog button', { hasText: '匯入匯出' }).click()
+  await w.locator('button', { hasText: '匯出 ZIP' }).click()
+  await w.locator('#export-missing li', { hasText: lost.file.name }).waitFor()
+  assert.ok(existsSync(zip))
+  await w.locator('button', { hasText: '選擇檔案並預覽' }).click()
+  await w.locator('.tokenBox', { hasText: '遺失引用' }).waitFor()
+  await clip('files-exchange')
+  const files = items().filter((n) => n.file).length
+  await w.locator('.tokenBox button', { hasText: '確認匯入' }).click()
+  await until(() => items().filter((n) => n.file).length > files, '匯入檔案')
+  console.log('獨立檔案: 放入、預覽、開啟、嵌入、取代、歷史、垃圾桶、附件轉存與匯出匯入驗證全部通過')
 } catch (e) {
   if (app) await clip('files-failure').catch(() => {})
   throw e
