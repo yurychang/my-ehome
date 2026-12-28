@@ -11,6 +11,7 @@ import {
   type CoreStateFile,
 } from './client'
 import { assetResponse } from './asset-response'
+import { ignoreBrokenPipe } from './broken-pipe'
 import { authorizeGoogle, googleClient } from './google-oauth'
 import { canOpenExternally, safeFileName } from './model'
 import {
@@ -56,6 +57,7 @@ function sendRequest(
   })
 }
 
+ignoreBrokenPipe()
 app.setName('My EHome')
 if (process.env.EHOME_TEST_DIR) app.setPath('userData', process.env.EHOME_TEST_DIR)
 
