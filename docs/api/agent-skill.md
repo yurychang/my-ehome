@@ -62,6 +62,10 @@ node build/cli.cjs batch apply changes.json --mode dry_run --json
 node build/cli.cjs batch apply changes.json --mode atomic --json
 node build/cli.cjs batch undo <batchId> --json
 
+# 獨立檔案: 放入與取代（取代後嵌入會跟著更新）
+node build/cli.cjs file add 機票.pdf --folder <folderId> --description "去程" --json
+node build/cli.cjs file replace <fileId> 新版機票.pdf --revision <rev> --json
+
 # 格式交換（自動套用授權與隱私投影，絕不包含未授權私密原文或私密附件）
 node build/cli.cjs export markdown --out notes.md --json
 node build/cli.cjs export json --out notes.json --json

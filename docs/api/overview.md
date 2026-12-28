@@ -10,9 +10,14 @@
 | 筆記 | POST /notes，GET、PATCH、DELETE /notes/{id}，DELETE 移入垃圾桶 |
 | 區塊 | GET /notes/{id}/blocks，PATCH /notes/{id}/blocks/{bid}，POST /notes/{id}/operations |
 | 附件 | POST /assets，GET /assets/{id}，GET /assets/{id}/content，DELETE /assets/{id} |
+| 獨立檔案 | POST /files 以 assetId 放入，PUT /files/{id}/content 取代內容。讀取、改名、說明、搬移與刪除沿用 /notes/{id} |
 | 版本 | GET /notes/{id}/revisions，POST /notes/{id}/restore |
 | 操作群組 | POST /batches，GET /batches/{id}，POST /batches/{id}/undo |
 | 交換與事件 | P3 POST /imports、/exports。P5 GET /changes、/events，POST /webhooks |
+
+上傳大檔案時以原始位元組送至 POST /assets，並在 X-Filename 提供編碼後的檔名。下載支援 Range。JSON 請求與回應的原檔上限為 25 MB。
+
+POST /exports 帶 raw: true 時直接串流檔案，數量放在 X-Note-Count、X-File-Count、X-Asset-Count 與 X-Missing-Count 標頭。POST /imports 可用 application/octet-stream 串流，並將 format、policy、targetFolderId、dryRun 放在查詢參數。匯入內容若只引用雜湊而沒有附上原檔，無權使用與不存在的原檔都以相同方式略過。
 
 讀取筆記支援 format=json、markdown、text、outline。先讀大綱再讀必要區塊。JSON 是精準操作格式。文字格式不表示完整還原能力。
 

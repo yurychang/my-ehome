@@ -9,6 +9,7 @@
 | 閱讀 | read_note 指定 note_id 及格式，read_block 另指定 block_id |
 | 建立或改寫 | create_note、edit_block、apply_operations，修改附預期修訂 |
 | 附件 | upload_asset、attach_asset、read_asset，使用可見的附件 ID |
+| 獨立檔案 | 先 upload_asset，再以 create_file 放入或 replace_file 取代，讀取與搬移沿用筆記工具 |
 | 批次與復原 | preview_batch、apply_batch、undo_batch，帶入群組或預覽識別碼 |
 
 ## 使用範例

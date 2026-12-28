@@ -2,6 +2,12 @@
 
 測試資料使用虛構的「旅行 / 東北角散步」、訂房代碼 SEA-2048、一張圖片、一份共用附件。本人、一般編輯者、唯讀者、只可新增私密內容者及無權限者分開測試。P1、P2、P3（MVP）與 P4（編輯體驗增強）案例均已完成自動化與桌面端驗證，P5 案例尚未執行。
 
+### 獨立檔案驗證
+
+Windows x64 0.5.0，Electron 44.3.0，Node.js 24。驗收條件見[獨立檔案規格](../../.scratch/standalone-files/spec.md)，由 `tests/files.test.ts`、`tests/files-sync.test.ts`、`tests/files-exchange.test.ts` 與 `tests/smoke-files.mjs` 驗證。另以 5 GB 檔案在核心完成放入、匯出 ZIP 與匯入，雜湊一致，記憶體增幅低於 30 MB。
+
+尚未驗證: 真實 GitHub 與 Google Drive 帳號 (只使用模擬伺服器)、影片預覽、在視窗中拖入 5 GB 檔案，以及打包版。
+
 ### P4 建置驗證
 
 Windows x64 0.4.0，Electron 44.3.0，Node.js 24。已通過 TypeScript 檢查及全部 23 項核心測試（A01–A18 完整回歸）。P4 測試涵蓋快速記事意外關閉草稿保留與新建/追加提交、同步嵌入即時跟隨來源與權限繼承、獨立副本隔離、來源刪除後不顯示舊內容、反向連結（連結/嵌入/關聯屬性）、結構化表格私密儲存格篩選防護、圖片 OCR 與音訊逐字稿搜尋權限隔離、布林複合搜尋（AND/OR/NOT）、階層父標籤含後代查詢與合併、範本日期時間展開與已儲存搜尋，並針對音訊、影片、PDF、進階圖片、日期、地點、多欄、嵌入等全部新增內容類型完成授權、Agent API、跨裝置同步與 Markdown/JSON/ZIP 格式交換驗證。

@@ -1,6 +1,6 @@
 # My EHome
 
-Windows x64 個人筆記桌面版 · Phase 4（v0.4.0）。Local First、Agent Friendly，可斷網使用，無需帳號。涵蓋本機筆記、Agent 授權與細粒度私密投影、跨裝置同步與格式交換，以及音訊/錄音/影片/PDF、進階圖片、結構化表格、多欄、同步嵌入、反向連結、範本、自訂屬性、複合搜尋、分頁與左右分割、獨立視窗、快速記事與頁面個人化。選取的主色、側欄寬度、分頁、快速記事草稿與 Agent 憑證皆僅保存於本機，不會同步至其他裝置。
+Windows x64 個人筆記桌面版 · Phase 4（v0.5.0）。Local First、Agent Friendly，可斷網使用，無需帳號。涵蓋本機筆記、獨立檔案、Agent 授權與細粒度私密投影、跨裝置同步與格式交換，以及音訊/錄音/影片/PDF、進階圖片、結構化表格、多欄、同步嵌入、反向連結、範本、自訂屬性、複合搜尋、分頁與左右分割、獨立視窗、快速記事與頁面個人化。選取的主色、側欄寬度、分頁、快速記事草稿與 Agent 憑證皆僅保存於本機，不會同步至其他裝置。
 
 ## 使用
 
@@ -10,6 +10,7 @@ Windows x64 個人筆記桌面版 · Phase 4（v0.4.0）。Local First、Agent F
 | --- | --- |
 | 新增 | 左上角加號或 Ctrl+N。標題可以留空。 |
 | 混合內容 | 空白行按 / 或選「新增區塊」。支援文字、表格（可排序與篩選）、圖片（旋轉/裁切/縮放/對齊/並排/說明/放大/替換）、音訊與錄音、影片、PDF 預覽、日期、地點、多欄與同步嵌入。 |
+| 獨立檔案 | 把圖片、PDF、影音或其他檔案拖到筆記樹或資料夾，不必先建立筆記。可預覽、加說明與標籤、用預設程式開啟，拖進筆記即可嵌入。「取代內容」會更新所有嵌入並保留歷史。不限制單檔大小，無法同步的原檔留在本機。 |
 | 範本、屬性與反向連結 | 頂列「範本」建立並套用共用範本（自動展開日期時間）；右側「筆記資訊」顯示反向連結、11 種型別自訂屬性與版本歷史；點擊「頁面樣式」調整圖示、封面、目錄、全寬、字型與字級。 |
 | 分頁、分割與快速記事 | 開啟多篇筆記自動出現分頁列；頂列可切換左右分割、獨立視窗或快速記事（全域快捷鍵 `Ctrl+Shift+N` 或系統匣，支援文字/貼圖/拖檔/錄音，`Ctrl+Enter` 儲存關閉，意外關閉自動保留草稿）。 |
 | 清單 | 在勾選框按 Tab 或 Shift+Tab 調整層級。筆記選單可隱藏已完成項目。 |
@@ -21,7 +22,7 @@ Windows x64 個人筆記桌面版 · Phase 4（v0.4.0）。Local First、Agent F
 | 配色 | 左下「設定」選跟隨系統、淺色或深色。六組主色或自訂選色器立即生效。重設外觀會一併重設側欄寬度。 |
 | Agent 與 API | 左下「設定 → Agent 權限 / 操作紀錄 / API 服務」建立專屬 Bearer 憑證、檢視操作紀錄、審核大量批次或控制本機常駐核心。 |
 | 跨裝置同步 | 左下「設定 → 同步」擇一連接本機資料夾、GitHub（預設私人庫）或 Google Drive（以瀏覽器登入 Google 帳號，建置前需[設定登入用戶端](docs/development/google-oauth.md)）。支援初次連接預覽、同名不同 ID 保留、單向覆蓋前自動建立復原點、自動/手動同步、暫停、按需下載與衝突解決中心。 |
-| 匯入匯出與維護 | 左下「設定 → 匯入匯出」支援 Markdown、JSON、ZIP（含原始附件）匯出與匯入預覽、外部 JSON 異常提示，以及一鍵重建 SQLite 搜尋索引。 |
+| 匯入匯出與維護 | 左下「設定 → 匯入匯出」支援 Markdown、JSON、ZIP（含附件與檔案的原檔，並列出缺漏）匯出與匯入預覽、外部 JSON 異常提示，以及一鍵重建 SQLite 搜尋索引。 |
 
 ## Agent 整合（REST / MCP / CLI）
 
@@ -29,13 +30,15 @@ Windows x64 個人筆記桌面版 · Phase 4（v0.4.0）。Local First、Agent F
 
 - **REST API 與 OpenAPI**: `GET http://127.0.0.1:<port>/api/v1/openapi.json`、`GET /api/v1/capabilities`
 - **MCP Stdio 伺服器**: `node build/mcp.cjs`（透過 `EHOME_TOKEN` 或本機設定檔驗證）
-- **CLI 命令列**: `node build/cli.cjs capabilities --json`（支援 `search`、`note`、`block`、`folder`、`tag`、`asset`、`revision`、`batch`、`export`、`import`、`auth`、`service`）
+- **CLI 命令列**: `node build/cli.cjs capabilities --json`（支援 `search`、`note`、`block`、`folder`、`tag`、`asset`、`file`、`revision`、`batch`、`export`、`import`、`auth`、`service`）
 
 ## 資料
 
-從「設定 → 開啟資料目錄」可找到資料。每篇筆記與資料夾保存於 `notes/`，原始附件按內容去重存於 `assets/`，不可變修訂存於 `history/`，操作群組存於 `changes/`。`root.json` 記錄共用項目清單、垃圾桶保留期限、刪除紀錄 (tombstones) 與附件描述。SQLite 搜尋索引、本機外觀偏好 (`device-prefs.json`)、Agent 憑證、同步憑證與衝突草稿、覆蓋前復原點、操作紀錄、通知與核心狀態皆位於 `.local/`（絕不參與同步）。
+從「設定 → 開啟資料目錄」可找到資料。每篇筆記、資料夾與獨立檔案的資訊保存於 `notes/`，原檔按內容去重存於 `assets/`，不可變修訂存於 `history/`，操作群組存於 `changes/`。`root.json` 記錄共用項目清單、垃圾桶保留期限、刪除紀錄 (tombstones) 與附件描述。SQLite 搜尋索引、本機外觀偏好 (`device-prefs.json`)、Agent 憑證、同步憑證與衝突草稿、覆蓋前復原點、操作紀錄、通知與核心狀態皆位於 `.local/`（絕不參與同步）。
 
-執行期間若以外部工具直接改寫 `notes/*.json`，核心會自動驗證並更新有效 JSON，遇到損壞 JSON 則保留上一有效版並發出通知。刪除筆記不自動清除附件原檔。
+執行期間若以外部工具直接改寫 `notes/*.json`，核心會自動驗證並更新有效 JSON，遇到損壞 JSON 則保留上一有效版並發出通知。原檔在筆記、檔案、垃圾桶與歷史都不再使用後才會清除。
+
+v0.5.0 變更了資料格式。同步的所有裝置須一起更新，舊版會拒絕開啟已升級的本機資料，也可能把同步來的檔案當成空白筆記。
 
 ## 開發與驗證
 
@@ -50,6 +53,7 @@ npm run smoke
 npm run smoke:p2
 npm run smoke:p3
 npm run smoke:p4
+npm run smoke:files
 npm run package
 ```
 
