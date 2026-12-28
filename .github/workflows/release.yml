@@ -1,7 +1,8 @@
 name: 驗證與發布
 
-# 手動執行: 檢查、打包並測試，不發布。
-# 推送 v* 標籤: 通過相同檢查後，把測過的那份 ZIP 發布到 GitHub Releases。
+# 檢查、打包並測試，通過後把測過的那份 ZIP 發布到 GitHub Releases。
+# 手動執行 (main): 依 package.json 的版本建立標籤並發布。
+# 推送 v* 標籤: 發布該標籤。
 on:
   push:
     tags: ['v*']
@@ -11,28 +12,41 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: release
+  cancel-in-progress: false
 
 jobs:
   verify:
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: 確認標籤與 package.json 版本一致
-        if: github.ref_type == 'tag'
+      - name: 確認發布版本
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
-            throw "標籤 $env:GITHUB_REF_NAME 與 package.json 的版本 $version 不一致"
+          $tag = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cne $tag) {
+              throw "標籤 $env:GITHUB_REF_NAME 與 package.json 的版本 $tag 不一致"
+            }
+          } else {
+            if ($env:GITHUB_REF_NAME -cne 'main') { throw '手動發布只能從 main 執行' }
+            $refs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref'
+            if ($LASTEXITCODE) { throw '無法查詢現有標籤' }
+            if ($refs -ccontains "refs/tags/$tag") {
+              throw "標籤 $tag 已存在，請先更新 package.json 的版本"
+            }
           }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: 確認發布版可登入 Google Drive
-        if: github.ref_type == 'tag'
         env:
           CLIENT_ID: ${{ secrets.EHOME_GOOGLE_CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.EHOME_GOOGLE_CLIENT_SECRET }}
@@ -88,13 +102,11 @@ jobs:
           retention-days: 7
 
       - name: 產生 SHA-256
-        if: github.ref_type == 'tag'
         run: |
           $hash = (Get-FileHash release/My-EHome-win-x64.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  My-EHome-win-x64.zip" | Set-Content release/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
         with:
           name: release
           path: |
@@ -106,7 +118,6 @@ jobs:
 
   publish:
     needs: verify
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -120,10 +131,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
         run: |
           tr -d '\r' < SHA256SUMS.txt | sha256sum -c -
           flags=()
           # 含連字號的版本 (例如 v0.6.0-beta.1) 標為預先發布版
-          [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" My-EHome-win-x64.zip SHA256SUMS.txt \
-            --verify-tag --title "My EHome $GITHUB_REF_NAME" --generate-notes "${flags[@]}"
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          # 推送標籤時沿用該標籤，手動執行時在測過的提交上建立標籤
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then flags+=(--verify-tag); else flags+=(--target "$GITHUB_SHA"); fi
+          gh release create "$TAG" My-EHome-win-x64.zip SHA256SUMS.txt \
+            --title "My EHome $TAG" --generate-notes "${flags[@]}"
