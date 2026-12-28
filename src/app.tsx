@@ -369,7 +369,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   if (n && !openTabs.includes(n.id)) openTabs.push(n.id)
   const splitTabs = (p.splitTabs || []).filter(id => Boolean(get(id)))
   if (splitNote && !splitTabs.includes(splitNote.id)) splitTabs.push(splitNote.id)
-  const showTabs = !!splitNote || (!standaloneNoteId && openTabs.length > 1)
+  const showTabs = !!splitNote || (!standaloneNoteId && openTabs.length > 0)
   const dark = p.mode === 'system' ? systemDark : p.mode === 'dark'
   const tags = [...new Set(live.flatMap((x) => x.tags))].sort()
   const children = (id: string) => sorted(activeLive.filter((x) => x.parent === id))

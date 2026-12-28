@@ -144,6 +144,11 @@ try {
   assert.equal(await w.locator('.title').inputValue(), '快速草稿筆記')
   await w.locator('.tabChip.active .tabClose').click()
   assert.equal(await w.locator('.title').inputValue(), '分頁測試')
+  // 關到只剩一個分頁時，分頁列仍要顯示目前筆記。
+  while (await w.locator('.tabClose').count()) await w.locator('.tabChip:not(.active) .tabClose').first().click()
+  assert.equal(await w.locator('.tabChip').count(), 1)
+  await w.locator('.tabChip.active', { hasText: '分頁測試' }).waitFor()
+  await clip('p4-single-tab')
 
   // 不需先建立一篇來源筆記即可新增範本。修改後仍是同一份範本。
   await w.locator('button[title="新增範本"]').click()
