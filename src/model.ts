@@ -37,6 +37,14 @@ export type AssetMeta = {
   size: number
   ocrText?: string
   transcript?: string
+  /** 原檔無法或尚未上傳時，記錄持有原檔的裝置。 */
+  holder?: AssetHolder
+}
+export type AssetHolder = { id: string; name: string }
+/** 原檔狀態。沒有列出的附件或檔案代表本機可直接開啟。 */
+export type AssetState = {
+  state: 'pending' | 'downloading' | 'uploading' | 'local_only' | 'elsewhere' | 'deleted'
+  device?: string
 }
 export type TombstoneRecord = { id: string; deletedAt: number; purgedAt: number; revision: string }
 
@@ -120,6 +128,8 @@ export type Block = {
   location?: LocationMeta
   target?: string
   targetBlockId?: string
+  /** 嵌入來源是檔案，來源永久刪除後仍能顯示正確提示。 */
+  targetFile?: boolean
   columns?: Block[][]
   private?: boolean
   updatedBy?: string
@@ -150,6 +160,11 @@ export type Entry = {
   revision: string
   parentRevisions?: string[]
   blocks: Block[]
+  /** 有值時此項目是獨立檔案，沒有區塊內容，也不能容納其他項目。 */
+  file?: Asset
+  description?: string
+  /** 使用者已手動刪除原檔的舊版內容雜湊。 */
+  purgedContent?: string[]
 }
 export type Prefs = {
   accent: string
@@ -535,6 +550,119 @@ export function entry(parent = '', folder = false, title = '', actor: Actor = US
   }
 }
 
+/** 去除路徑與 Windows 會忽略的結尾字元，避免 `a.exe.` 之類的名稱繞過副檔名判斷。 */
+export function safeFileName(name: string): string {
+  // eslint-disable-next-line no-control-regex
+  return name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || '未命名檔案'
+}
+
+const extension = (name: string) => /\.[^.\s]+$/.exec(name)?.[0].toLowerCase() || ''
+
+/** 另存或開啟時的檔名。使用者改名時省略副檔名也會補回。 */
+export function fileName(n: Entry): string {
+  const original = n.file?.name || ''
+  const title = n.title.trim() || original
+  const ext = extension(original)
+  return safeFileName(ext && extension(title) !== ext ? title + ext : title)
+}
+
+export function fileKind(asset: Asset): 'image' | 'audio' | 'video' | 'pdf' | 'file' {
+  if (asset.mime.startsWith('image/')) return 'image'
+  if (asset.mime.startsWith('audio/')) return 'audio'
+  if (asset.mime.startsWith('video/')) return 'video'
+  return asset.mime === 'application/pdf' ? 'pdf' : 'file'
+}
+
+export function formatBytes(size = 0): string {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  while (size >= 1024 && i < units.length - 1) {
+    size /= 1024
+    i++
+  }
+  return `${i ? size.toFixed(size < 10 ? 1 : 0) : size} ${units[i]}`
+}
+
+const BLOCKED_TYPES = new Set(
+  (
+    'exe com scr pif cpl msi msp mst msix msixbundle appx appxbundle appinstaller application gadget ' +
+    'bat cmd ps1 ps1xml ps2 psc1 psd1 psm1 vb vbe vbs js jse ws wsf wsc wsh hta sct shb shs ' +
+    'lnk url website scf inf ins isp job reg rgs msc chm hlp jar jnlp py pyw pyz pl rb sh ' +
+    'dll ocx sys drv xll wll ade adp mde settingcontent-ms library-ms search-ms searchconnector-ms ' +
+    'theme themepack diagcab iso img vhd vhdx'
+  ).split(' '),
+)
+
+/** 執行檔與腳本只能另存，不直接交給系統開啟。 */
+export function canOpenExternally(name: string): boolean {
+  const ext = extension(safeFileName(name)).slice(1)
+  return Boolean(ext) && !BLOCKED_TYPES.has(ext)
+}
+
+/** 項目直接引用的所有原檔，包含檔案本身、附件與多欄內的附件。 */
+export function entryAssets(n: Pick<Entry, 'blocks' | 'file'>): Asset[] {
+  const out: Asset[] = n.file ? [n.file] : []
+  const scan = (blocks: Block[]) => {
+    for (const b of blocks) {
+      if (b.asset) out.push(b.asset)
+      b.columns?.forEach(scan)
+    }
+  }
+  scan(n.blocks)
+  return out
+}
+
+/** GitHub 內容介面的單檔上限。 */
+export const GITHUB_ASSET_LIMIT = 50 * 1024 * 1024
+
+/** 仍嵌入這些項目的筆記。 */
+export function embeddersOf(items: Entry[], ids: Set<string>): Entry[] {
+  const embeds = (blocks: Block[]): boolean =>
+    blocks.some((b) => (b.type === 'embed' && ids.has(b.target || '')) || Boolean(b.columns?.some(embeds)))
+  return items.filter((n) => !ids.has(n.id) && embeds(n.blocks))
+}
+
+export function fileEntry(parent: string, asset: Asset, actor: Actor = USER_ACTOR): Entry {
+  return { ...entry(parent, false, asset.name, actor), blocks: [], file: { ...asset } }
+}
+
+/** 檔案只能放在資料夾或根目錄。指定筆記時，改用它所在的最近資料夾。 */
+export function fileParent(items: Entry[], id: string): string {
+  const seen = new Set<string>()
+  let cur = items.find((x) => x.id === id)
+  while (cur && !cur.folder && !seen.has(cur.id)) {
+    seen.add(cur.id)
+    const parent = cur.parent
+    cur = items.find((x) => x.id === parent)
+  }
+  return cur?.folder && !cur.deletedAt ? cur.id : ''
+}
+
+/** 放入檔案。同一位置已有相同內容時略過。 */
+export function addFiles(items: Entry[], target: string, assets: Asset[], actor?: Actor) {
+  const parent = fileParent(items, target)
+  const next = items.slice()
+  const added: Entry[] = []
+  const skipped: Asset[] = []
+  for (const asset of assets) {
+    if (next.some((x) => x.file?.hash === asset.hash && x.parent === parent && !x.deletedAt)) {
+      skipped.push(asset)
+      continue
+    }
+    const n = fileEntry(parent, asset, actor)
+    n.order += added.length
+    next.push(n)
+    added.push(n)
+  }
+  return { items: next, added, skipped, parent }
+}
+
+/** 取代檔案內容，保留名稱、標籤、說明與嵌入。 */
+export function replacedFile(n: Entry, asset: Asset): Partial<Entry> {
+  const purged = n.purgedContent?.filter((h) => h !== asset.hash)
+  return { file: { ...asset }, ...(n.purgedContent ? { purgedContent: purged } : {}) }
+}
+
 export function blockRuns(b: Block): Run[] {
   if (b.runs && b.runs.length) return b.runs
   return b.text ? [{ text: b.text }] : []
@@ -586,9 +714,10 @@ export function displayBlockText(b: Block, privacyMode = false): string {
 }
 
 export const label = (n: Entry, privacyMode = false) => {
-  if (privacyMode && n.private) return n.folder ? '私密資料夾' : '私密筆記'
+  if (privacyMode && n.private) return n.folder ? '私密資料夾' : n.file ? '私密檔案' : '私密筆記'
   const title = n.title.trim()
   if (title) return title
+  if (n.file) return n.file.name
   const firstText = n.blocks
     .map((b) => displayBlockText(b, privacyMode).trim().split('\n')[0])
     .find(Boolean)
@@ -620,17 +749,24 @@ export function below(items: Entry[], id: string) {
   return set
 }
 
-/** 歸屬結構是否有效: 父項存在、資料夾不在筆記內，且沒有循環。父項在垃圾桶內仍屬有效。 */
+/** 歸屬結構是否有效: 父項存在且不是檔案、資料夾與檔案不在筆記內，且沒有循環。父項在垃圾桶內仍屬有效。 */
 export function validParent(items: Entry[], n: Entry) {
   if (!n.parent) return true
   const p = items.find((x) => x.id === n.parent)
-  return !!p && (!n.folder || p.folder) && !below(items, n.id).has(n.parent)
+  return !!p && !p.file && ((!n.folder && !n.file) || p.folder) && !below(items, n.id).has(n.parent)
 }
 
 export function canMove(items: Entry[], n: Entry, target: string) {
   const p = items.find((x) => x.id === target)
   return (
-    !target || !!(p && !p.deletedAt && (!n.folder || p.folder) && !below(items, n.id).has(target))
+    !target ||
+    !!(
+      p &&
+      !p.deletedAt &&
+      !p.file &&
+      ((!n.folder && !n.file) || p.folder) &&
+      !below(items, n.id).has(target)
+    )
   )
 }
 
@@ -755,7 +891,7 @@ export function searchable(n: Entry) {
     ...Object.entries(n.typedProperties || {}).map(([k, v]) => `${k} ${typeof v.value === 'string' ? v.value : JSON.stringify(v.value ?? '')}`),
   ]
   return [
-    { block: '', text: [n.title, ...n.tags, ...propStrings].join(' ') },
+    { block: '', text: [n.title, n.file?.name, n.description, ...n.tags, ...propStrings].filter(Boolean).join(' ') },
     ...n.blocks.map((b) => ({
       block: b.id,
       text: flattenBlockText(b),
@@ -798,6 +934,7 @@ export function filterTableRows(
 
 export type ResolvedUserEmbed =
   | { status: 'deleted' }
+  | { status: 'trashed'; sourceNote: Entry }
   | { status: 'ok'; sourceNote: Entry; blocks: Block[] }
 
 export function resolveEmbedForUser(
@@ -806,8 +943,9 @@ export function resolveEmbedForUser(
   targetBlockId?: string,
 ): ResolvedUserEmbed {
   if (!targetNoteId) return { status: 'deleted' }
-  const src = items.find((x) => x.id === targetNoteId && !x.deletedAt)
-  if (!src) return { status: 'deleted' }
+  const src = items.find((x) => x.id === targetNoteId)
+  if (src?.file && src.deletedAt) return { status: 'trashed', sourceNote: src }
+  if (!src || src.deletedAt) return { status: 'deleted' }
   if (targetBlockId) {
     const blk = src.blocks.find((b) => b.id === targetBlockId)
     if (!blk) return { status: 'deleted' }
@@ -958,6 +1096,7 @@ export type SyncStatus = {
   pendingChanges: number
   conflictCount: number
   missingAssets: string[]
+  assetStates: Record<string, AssetState>
   failedItems: SyncFailedItem[]
   lastError: string | null
   plaintextAcknowledged: boolean
@@ -1004,7 +1143,11 @@ export type Bridge = {
   save: (lib: Library) => Promise<void>
   search: (query: string) => Promise<Hit[]>
   add: (name: string, data: Uint8Array) => Promise<Asset>
+  /** 有本機路徑時由核心直接複製，不經過視窗記憶體。 */
+  addFile: (file: File) => Promise<Asset>
   download: (a: Asset) => Promise<void>
+  /** 以預設程式開啟唯讀副本。 */
+  openFile: (a: Asset) => Promise<void>
   open: (url: string) => Promise<void>
   folder: () => Promise<void>
   onClosing: (callback: () => void) => void
@@ -1055,7 +1198,7 @@ export type Bridge = {
   ) => Promise<{ status: SyncStatus; library: Library }>
   syncRecoveryPoints: () => Promise<RecoveryPoint[]>
   syncRestoreRecoveryPoint: (id: string) => Promise<{ library: Library }>
-  syncDownloadAsset: (hash: string) => Promise<{ ok: boolean; hash: string }>
+  syncDownloadAsset: (hash: string) => Promise<{ ok: boolean; hash: string; queued?: boolean }>
   syncPickFolder: () => Promise<string | null>
   syncGDriveLogin: () => Promise<{ auth: GDriveAuthSummary; accountChanged: boolean }>
   syncGDriveCancelLogin: () => Promise<void>
@@ -1063,7 +1206,7 @@ export type Bridge = {
   externalIssues: () => Promise<ExternalIssue[]>
   externalDismissIssue: (id: string) => Promise<void>
   rebuildIndex: () => Promise<{ indexedNotes: number }>
-  exportFile: (format: ExportFormat) => Promise<{ canceled: boolean; filePath?: string }>
+  exportFile: (format: ExportFormat) => Promise<{ canceled: boolean; filePath?: string; missing?: string[] }>
   importPickAndPreview: () => Promise<{
     canceled: boolean
     filePath?: string

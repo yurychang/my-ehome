@@ -51,6 +51,18 @@ function validateExternalEntry(
   if (!Array.isArray(obj.blocks)) {
     return { ok: false, reason: '缺少 blocks 陣列' }
   }
+  if (obj.file !== undefined) {
+    const f = obj.file as Record<string, unknown> | null
+    if (
+      obj.folder ||
+      !f ||
+      typeof f.hash !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(f.hash) ||
+      typeof f.name !== 'string' ||
+      typeof f.mime !== 'string'
+    )
+      return { ok: false, reason: '檔案欄位 file 格式無效' }
+  }
   const validKinds = new Set(Object.keys(types))
   for (let i = 0; i < obj.blocks.length; i++) {
     const b = obj.blocks[i] as Record<string, unknown>
@@ -70,7 +82,8 @@ function validateExternalEntry(
   if (typeof parsed.created !== 'number') parsed.created = Date.now()
   if (typeof parsed.updated !== 'number') parsed.updated = Date.now()
   if (typeof parsed.revision !== 'string' || !parsed.revision) parsed.revision = uid()
-  if (!parsed.folder) {
+  if (parsed.file) parsed.blocks = []
+  else if (!parsed.folder) {
     parsed.blocks = normalize(
       parsed.blocks.map((blk) => {
         const b = { ...blk }

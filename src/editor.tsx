@@ -66,12 +66,17 @@ import {
   maskText,
   filterTableRows,
   resolveEmbedForUser,
+  fileKind,
   type Kind,
   type Entry,
   type Block,
   type Mark,
   type Run,
+  type Asset,
+  type AssetState,
 } from './model'
+import { CloudNote, FileEmbed, FileIcon, MissingAsset, droppedFiles, isMissing, pdfSource, reason } from './file-view'
+import { toast } from './toast'
 
 const icons: Record<Kind, typeof Type> = {
   p: Type,
@@ -446,7 +451,7 @@ function ImageFigure({
           if (!f) return
           busy(
             (async () => {
-              const asset = await window.home.add(f.name, new Uint8Array(await f.arrayBuffer()))
+              const asset = await window.home.addFile(f)
               save({ asset })
             })(),
           )
@@ -654,8 +659,10 @@ type Props = {
   hide: boolean
   privacyMode: boolean
   fixedToolbar?: boolean
-  missingAssets?: string[]
+  assetStates?: Record<string, AssetState>
   onDownloadAsset?: (hash: string) => Promise<void>
+  onRestore?: (id: string) => void
+  onSaveAsFile?: (asset: Asset, isPrivate: boolean) => void
   update: (id: string, blocks: Block[]) => void
   go: (id: string) => void
   busy: (job: Promise<void>) => void
@@ -669,8 +676,10 @@ export function Editor({
   hide,
   privacyMode,
   fixedToolbar = false,
-  missingAssets = [],
+  assetStates = {},
   onDownloadAsset,
+  onRestore,
+  onSaveAsFile,
   update,
   go,
   busy,
@@ -784,24 +793,19 @@ export function Editor({
     if (!files.length) return
     busy(
       (async () => {
-        const blocks = await Promise.all(
-          files.map(async (file) => {
-            const asset = await window.home.add(file.name, new Uint8Array(await file.arrayBuffer()))
-            const inferred: Kind = forcedKind
-              ? forcedKind
-              : asset.mime.startsWith('image/')
-                ? 'image'
-                : asset.mime.startsWith('audio/')
-                  ? 'audio'
-                  : asset.mime.startsWith('video/')
-                    ? 'video'
-                    : asset.mime === 'application/pdf'
-                      ? 'pdf'
-                      : 'file'
-            return { ...block(inferred), asset }
-          }),
-        )
-        insert(id, blocks, true)
+        const blocks: Block[] = []
+        const failed: string[] = []
+        for (const file of files) {
+          try {
+            const asset = await window.home.addFile(file)
+            const kind = fileKind(asset)
+            blocks.push({ ...block(forcedKind || kind), asset })
+          } catch (err) {
+            failed.push(`${file.name}: ${reason(err)}`)
+          }
+        }
+        if (blocks.length) insert(id, blocks, true)
+        if (failed.length) toast.error('部分附件無法加入。' + failed.join('；'))
       })(),
     )
   }
@@ -924,7 +928,11 @@ export function Editor({
   )
   function link(id: string) {
     const kind: Kind = menu?.action === 'embed' ? 'embed' : 'link'
-    insert(menu!.id, [{ ...block(kind), target: id }], true)
+    insert(menu!.id, [reference(kind, id)], true)
+  }
+  function reference(kind: Kind, id: string): Block {
+    const isFile = Boolean(items.find((x) => x.id === id)?.file)
+    return { ...block(kind), target: id, ...(kind === 'embed' && isFile ? { targetFile: true } : {}) }
   }
   let number = 0
 
@@ -971,8 +979,14 @@ export function Editor({
         e.preventDefault()
         const i = bs.findIndex((x) => x.id === drag.current),
           j = bs.findIndex((x) => x.id === drop)
+        const fileId = e.dataTransfer.getData('application/x-ehome-file')
+        const { files, folders } = droppedFiles(e.dataTransfer)
         if (i >= 0) set(reorder(bs, i, j === -1 ? bs.length : j))
-        else attach([...e.dataTransfer.files], drop)
+        else if (fileId) insert(drop, [reference('embed', fileId)], true)
+        else {
+          if (folders.length) toast.error(`無法加入資料夾: ${folders.join('、')}`)
+          attach(files, drop)
+        }
         drag.current = ''
         setDrop('')
       }}
@@ -1111,20 +1125,44 @@ export function Editor({
                     onClick={() => target && go(target.id)}
                   >
                     <Link2 />
-                    {target ? label(target, privacyMode) : '來源筆記已刪除'}
+                    {target ? label(target, privacyMode) : '來源已刪除'}
                   </button>
                 ) : b.type === 'embed' ? (
                   (() => {
                     const resolved = resolveEmbedForUser(items, b.target, b.targetBlockId)
+                    if (resolved.status === 'trashed') {
+                      return (
+                        <div className="embedCard deleted" aria-label="檔案在垃圾桶">
+                          <Trash2 />
+                          <span>檔案在垃圾桶</span>
+                          {onRestore && (
+                            <button onClick={() => onRestore(resolved.sourceNote.id)}>還原</button>
+                          )}
+                        </div>
+                      )
+                    }
                     if (resolved.status === 'deleted') {
                       return (
                         <div className="embedCard deleted" aria-label="嵌入來源已刪除">
                           <Layers />
-                          <span>來源已刪除（不顯示舊內容）</span>
+                          <span>{b.targetFile ? '檔案已刪除' : '來源已刪除（不顯示舊內容）'}</span>
                         </div>
                       )
                     }
                     const srcNote = resolved.sourceNote
+                    if (srcNote.file) {
+                      return (
+                        <FileEmbed
+                          n={srcNote}
+                          title={label(srcNote, privacyMode)}
+                          masked={Boolean(privacyMode && srcNote.private)}
+                          state={assetStates[srcNote.file.hash]}
+                          busy={busy}
+                          onOpen={() => go(srcNote.id)}
+                          onDownload={onDownloadAsset}
+                        />
+                      )
+                    }
                     const copyAsIndependent = () => {
                       const cloned = resolved.blocks.map((sb) => ({
                         ...structuredClone(sb),
@@ -1269,32 +1307,24 @@ export function Editor({
                     </div>
                   </div>
                 ) : b.type === 'audio' ? (
-                  b.asset && missingAssets.includes(b.asset.hash) ? (
-                    <div className="privateMask" aria-label="附件待下載">
-                      <FileDown />
-                      <span>{b.asset.name} — 待下載（離線缺少原檔）</span>
-                      {onDownloadAsset && (
-                        <button onClick={() => busy(onDownloadAsset(b.asset!.hash))}>
-                          立即下載
-                        </button>
-                      )}
-                    </div>
+                  b.asset && isMissing(assetStates[b.asset.hash]) ? (
+                    <MissingAsset
+                      name={b.asset.name}
+                      state={assetStates[b.asset.hash]}
+                      onDownload={onDownloadAsset && (() => busy(onDownloadAsset(b.asset!.hash)))}
+                    />
                   ) : (
                     <AudioBlock b={b} save={save} busy={busy} />
                   )
                 ) : b.type === 'line' ? (
                   <hr />
                 ) : b.asset ? (
-                  missingAssets.includes(b.asset.hash) ? (
-                    <div className="privateMask" aria-label="附件待下載">
-                      <FileDown />
-                      <span>{b.asset.name} — 待下載（離線缺少原檔）</span>
-                      {onDownloadAsset && (
-                        <button onClick={() => busy(onDownloadAsset(b.asset!.hash))}>
-                          立即下載
-                        </button>
-                      )}
-                    </div>
+                  isMissing(assetStates[b.asset.hash]) ? (
+                    <MissingAsset
+                      name={b.asset.name}
+                      state={assetStates[b.asset.hash]}
+                      onDownload={onDownloadAsset && (() => busy(onDownloadAsset(b.asset!.hash)))}
+                    />
                   ) : b.type === 'image' ? (
                     <ImageFigure b={b} save={save} busy={busy} />
                   ) : b.type === 'video' ? (
@@ -1322,7 +1352,7 @@ export function Editor({
                       <iframe
                         className="pdfPreview"
                         title={b.asset.name}
-                        src={'ehome-asset://' + b.asset.hash + '/original'}
+                        src={pdfSource(b.asset, b.asset.name)}
                       />
                       <button onClick={() => busy(window.home.download(b.asset!))}>
                         <FileDown />
@@ -1382,6 +1412,7 @@ export function Editor({
                     )}
                   </>
                 )}
+                {b.asset && <CloudNote state={assetStates[b.asset.hash]} />}
               </>
             )}
           </div>
@@ -1468,6 +1499,17 @@ export function Editor({
                 {bs[mi].private ? <ShieldOff /> : <Shield />}
                 {bs[mi].private ? '取消區塊私密' : '將區塊設為私密'}
               </button>
+              {bs[mi].asset && onSaveAsFile && (
+                <button
+                  onClick={() => {
+                    onSaveAsFile(bs[mi].asset!, Boolean(bs[mi].private))
+                    dismiss()
+                  }}
+                >
+                  <File />
+                  另存為檔案
+                </button>
+              )}
               <button className="danger" onClick={() => remove(mi)}>
                 <Trash2 />
                 刪除區塊
@@ -1479,9 +1521,9 @@ export function Editor({
                 autoFocus
                 placeholder={
                   menu.action === 'link'
-                    ? '搜尋連結筆記'
+                    ? '搜尋連結項目'
                     : menu.action === 'embed'
-                      ? '搜尋要嵌入的筆記'
+                      ? '搜尋要嵌入的筆記或檔案'
                       : '搜尋區塊'
                 }
                 value={filter}
@@ -1499,12 +1541,12 @@ export function Editor({
                 links.length ? (
                   links.map((n) => (
                     <button key={n.id} onClick={() => link(n.id)}>
-                      {menu.action === 'embed' ? <Layers /> : <FileText />}
+                      {n.file ? <FileIcon asset={n.file} /> : menu.action === 'embed' ? <Layers /> : <FileText />}
                       {label(n, privacyMode)}
                     </button>
                   ))
                 ) : (
-                  <small>沒有其他符合的筆記</small>
+                  <small>沒有其他符合的項目</small>
                 )
               ) : (
                 available.map((k) => {

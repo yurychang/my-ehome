@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import type { Readable } from 'node:stream'
 import { join } from 'node:path'
 import { LibraryStore } from './library.ts'
 import {
   BULK_THRESHOLD,
+  addFiles,
+  replacedFile,
   ROLE_TEMPLATES,
   USER_ACTOR,
   below,
@@ -17,6 +19,7 @@ import {
   reorder,
   runsToHtml,
   runsToText,
+  safeFileName,
   sorted,
   toggle,
   trash,
@@ -77,6 +80,7 @@ import {
   CoreError,
   canAgentSeeAsset,
   canAgentSeeEntry,
+  canAgentUseAsset,
   projectBlockForAgent,
   projectNoteForAgent,
   projectRevisionForAgent,
@@ -213,6 +217,22 @@ export class CoreService {
   }
 
   userSave(next: Library): void {
+    const kept = new Set(next.items.map((n) => n.id))
+    const known = new Set(this.lib.items.map((n) => n.id))
+    // 從垃圾桶移除才是永久刪除。其他缺漏可能來自內容較舊的視窗
+    for (const n of this.lib.items) {
+      if (kept.has(n.id) || !n.deletedAt) continue
+      this.store.tombstones[n.id] = {
+        id: n.id,
+        deletedAt: n.deletedAt,
+        purgedAt: Date.now(),
+        revision: n.revision,
+      }
+    }
+    next = {
+      ...next,
+      items: next.items.filter((n) => known.has(n.id) || !(n.updated <= this.store.tombstones[n.id]?.purgedAt)),
+    }
     this.store.save(next, { actor: USER_ACTOR, summary: '桌面編輯' })
     this.lib = structuredClone(next)
     this.bumpVersion()
@@ -239,6 +259,22 @@ export class CoreService {
     return this.store.add(name, data)
   }
 
+  userAddAssetStream(name: string, source: Readable, size?: number): Promise<Asset> {
+    return this.storeAsset(() => this.store.addStream(name, source, size))
+  }
+
+  userAddAssetPath(path: string, name: string): Promise<Asset> {
+    return this.storeAsset(() => this.store.addPath(path, name))
+  }
+
+  private async storeAsset(write: () => Promise<Asset>): Promise<Asset> {
+    try {
+      return await write()
+    } catch (err) {
+      throw new CoreError(422, 'FILE_UNREADABLE', err instanceof Error ? err.message : String(err))
+    }
+  }
+
   userAssetPath(hash: string): string {
     return this.store.asset(hash)
   }
@@ -252,9 +288,14 @@ export class CoreService {
     if (!note) throw new CoreError(404, 'NOT_FOUND', '找不到筆記')
     const rev = this.store.loadRevisions(noteId).find((r) => r.revision === revision)
     if (!rev) throw new CoreError(404, 'NOT_FOUND', '找不到指定版本')
+    this.assertRestorable(note, rev)
+    if (note.file && note.locked) throw new CoreError(403, 'NOTE_LOCKED', '檔案已鎖定，請先解除鎖定')
     const restored: Entry = {
       ...structuredClone(rev.snapshot),
       id: note.id,
+      ...(note.purgedContent ? { purgedContent: note.purgedContent } : {}),
+      // 原位置可能已不存在
+      parent: canMove(this.lib.items, note, rev.snapshot.parent) ? rev.snapshot.parent : note.parent,
       updated: Date.now(),
       updatedBy: USER_ACTOR.name,
       revision: uid(),
@@ -267,7 +308,18 @@ export class CoreService {
     }
     this.store.save(nextLib, { actor: USER_ACTOR, summary: `還原至版本 ${revision.slice(0, 8)}` })
     this.lib = structuredClone(nextLib)
+    this.bumpVersion()
+    this.scheduleAutoSync()
     return this.userLoad()
+  }
+
+  private assertRestorable(note: Entry, rev: RevisionRecord) {
+    if (Boolean(note.file) !== Boolean(rev.snapshot.file)) {
+      throw new CoreError(409, 'CONFLICT', '此版本的項目類型不同，無法還原')
+    }
+    if (rev.snapshot.file && note.purgedContent?.includes(rev.snapshot.file.hash)) {
+      throw new CoreError(410, 'CONTENT_PURGED', '此版本的原檔已刪除，無法還原')
+    }
   }
 
   // --- Agent Management (User Only) ---
@@ -750,7 +802,7 @@ export class CoreService {
 
     if (input.noteId) {
       const src = this.lib.items.find((x) => x.id === input.noteId)
-      if (!src) throw new CoreError(404, 'NOT_FOUND', '找不到來源筆記')
+      if (!src || src.file) throw new CoreError(404, 'NOT_FOUND', '找不到來源筆記')
       if (input.scope === 'blocks' && input.blockIds?.length) {
         const idSet = new Set(input.blockIds)
         sourceBlocks = src.blocks.filter((b) => idSet.has(b.id)).map((b) => structuredClone(b))
@@ -852,7 +904,7 @@ export class CoreService {
     const expandedBlocks = this.instantiateTemplateBlocks(tpl.blocks, now, USER_ACTOR)
 
     if (opts.targetNoteId) {
-      const target = this.lib.items.find((x) => x.id === opts.targetNoteId && !x.deletedAt)
+      const target = this.lib.items.find((x) => x.id === opts.targetNoteId && !x.deletedAt && !x.file)
       if (!target) throw new CoreError(404, 'NOT_FOUND', '找不到目標筆記')
       const nextBlocks = normalize([...target.blocks, ...expandedBlocks])
       const nextItems = change(this.lib.items, target.id, { blocks: nextBlocks }, USER_ACTOR)
@@ -946,7 +998,7 @@ export class CoreService {
     let targetEntry: Entry
     let nextItems: Entry[]
     if (draft.mode === 'append' && draft.targetNoteId) {
-      const target = this.lib.items.find((x) => x.id === draft.targetNoteId && !x.deletedAt)
+      const target = this.lib.items.find((x) => x.id === draft.targetNoteId && !x.deletedAt && !x.file)
       if (!target) throw new CoreError(404, 'NOT_FOUND', '找不到要追加的目標筆記')
       const mergedTags = [...new Set([...target.tags, ...(draft.tags || [])])]
       nextItems = change(
@@ -1120,6 +1172,26 @@ export class CoreService {
     return n
   }
 
+  /** 區塊操作只適用於筆記。 */
+  private assertIsNote(n: Entry) {
+    if (n.file) throw new CoreError(422, 'NOT_A_NOTE', '此項目是檔案，沒有區塊內容')
+  }
+
+  private requireNoteParent(agent: AgentConfig, parentId: string, action: string) {
+    if (this.requireVisibleNote(agent, parentId, action, { allowFolder: true }).file) {
+      throw new CoreError(422, 'INVALID_ARGUMENT', '檔案不能容納其他項目')
+    }
+  }
+
+  private requireUsableAsset(agent: AgentConfig, assetId: string): Asset {
+    if (!canAgentUseAsset(agent, this.lib.items, assetId) || !this.store.hasAssetFile(assetId)) {
+      this.audit(actorOf(agent), 'asset.use', 'asset', assetId, 'denied', undefined, '附件不存在或無權使用', 'NOT_FOUND')
+      throw new CoreError(404, 'NOT_FOUND', '找不到指定的附件，請先上傳')
+    }
+    const { hash, name, mime, size } = this.store.getAssetMeta(assetId)!
+    return { hash, name, mime, size }
+  }
+
   private assertCanEditNote(agent: AgentConfig, note: Entry, action: string) {
     if (this.syncEngine.getConflicts().some((c) => c.noteId === note.id)) {
       this.deny(agent, action, 'note', note.id, 409, 'SYNC_CONFLICT', '筆記目前有未解決的同步衝突，請先於桌面端解決衝突')
@@ -1147,8 +1219,8 @@ export class CoreService {
     const p = agent.permissions
     const actions: string[] = []
     if (p.read) actions.push('capabilities', 'search', 'read_note', 'read_block', 'list_folders', 'list_tags', 'read_asset', 'export')
-    if (p.createNote) actions.push('create_note', 'upload_asset', 'import')
-    if (p.editOwn || p.editAny) actions.push('edit_block', 'update_note', 'apply_operations', 'batch')
+    if (p.createNote) actions.push('create_note', 'create_file', 'upload_asset', 'import')
+    if (p.editOwn || p.editAny) actions.push('replace_file', 'edit_block', 'update_note', 'apply_operations', 'batch')
     if (p.manageTags) actions.push('manage_tags')
     if (p.manageFolders) actions.push('manage_folders')
     if (p.trash) actions.push('delete_note', 'delete_folder')
@@ -1161,7 +1233,7 @@ export class CoreService {
     if (p.deletePrivate) actions.push('delete_private')
 
     return {
-      version: '0.4.0',
+      version: '0.5.0',
       apiVersion: 'v1',
       formats: ['json', 'markdown', 'text', 'outline'],
       exchangeFormats: ['markdown', 'json', 'zip'],
@@ -1324,6 +1396,9 @@ export class CoreService {
     }
     for (const n of this.lib.items) {
       if (n.folder || !canAgentSeeEntry(agent, this.lib.items, n)) continue
+      if (n.file?.hash === assetId) {
+        return { id: assetId, name: n.file.name, mime: n.file.mime, size: n.file.size }
+      }
       for (const b of n.blocks) {
         if (b.asset?.hash === assetId && (!b.private || agent.permissions.readPrivate)) {
           return { id: b.asset.hash, name: b.asset.name, mime: b.asset.mime }
@@ -1333,10 +1408,18 @@ export class CoreService {
     throw new CoreError(404, 'NOT_FOUND', '找不到指定的附件')
   }
 
-  agentReadAssetContent(agent: AgentConfig, assetId: string): { mime: string; name: string; data: Buffer } {
+  /** 回傳原檔路徑，由 HTTP 層串流送出。 */
+  agentReadAssetContent(agent: AgentConfig, assetId: string): { mime: string; name: string; path: string } {
     const meta = this.agentReadAssetMeta(agent, assetId)
-    const data = readFileSync(this.store.asset(assetId))
-    return { mime: meta.mime, name: meta.name, data }
+    if (!this.store.hasAssetFile(assetId)) {
+      const holder = this.store.assetsMeta[assetId]?.holder
+      throw new CoreError(
+        409,
+        'ASSET_NOT_LOCAL',
+        holder ? `原檔僅在「${holder.name}」` : '原檔不在這台裝置，請先在桌面版下載',
+      )
+    }
+    return { mime: meta.mime, name: meta.name, path: this.store.asset(assetId) }
   }
 
   agentListRevisions(agent: AgentConfig, noteId: string) {
@@ -1400,12 +1483,18 @@ export class CoreService {
       if (item.location) b.location = structuredClone(item.location)
       if (item.target) b.target = item.target
       if (item.targetBlockId) b.targetBlockId = item.targetBlockId
+      if (kind === 'embed') {
+        const source = this.lib.items.find((x) => x.id === item.target)
+        if (source?.file && canAgentSeeEntry(agent, this.lib.items, source)) b.targetFile = true
+      }
       if (kind === 'columns' && Array.isArray(item.columns)) {
         b.columns = item.columns.map((col) => this.buildBlocksFromInput(agent, col))
       }
       if (item.assetId) {
-        // Verify asset exists
         this.store.asset(item.assetId)
+        if (!canAgentUseAsset(agent, this.lib.items, item.assetId)) {
+          throw new CoreError(404, 'NOT_FOUND', '找不到指定的附件')
+        }
         const storedMeta = this.store.getAssetMeta(item.assetId)
         b.asset = {
           hash: item.assetId,
@@ -1568,13 +1657,119 @@ export class CoreService {
     return { tag: tagName, affected }
   }
 
-  agentUploadAsset(agent: AgentConfig, name: string, data: Uint8Array) {
+  private assertCanUpload(agent: AgentConfig) {
     if (!agent.permissions.createNote && !agent.permissions.editAny && !agent.permissions.editOwn) {
       this.deny(agent, 'asset.upload', 'asset', '', 403, 'FORBIDDEN', '無權上傳附件')
     }
-    const a = this.store.add(name, data)
+  }
+
+  agentUploadAsset(agent: AgentConfig, name: string, data: Uint8Array) {
+    this.assertCanUpload(agent)
+    return this.uploaded(agent, this.store.add(name, data))
+  }
+
+  async agentUploadAssetStream(agent: AgentConfig, name: string, source: Readable, size?: number) {
+    this.assertCanUpload(agent)
+    return this.uploaded(agent, await this.userAddAssetStream(name, source, size))
+  }
+
+  private uploaded(agent: AgentConfig, a: Asset) {
     this.audit(actorOf(agent), 'asset.upload', 'asset', a.hash, 'ok', undefined, '上傳附件')
     return { id: a.hash, name: a.name, mime: a.mime }
+  }
+
+  /** 將已上傳的內容放成獨立檔案。權限與建立筆記相同。 */
+  agentCreateFile(
+    agent: AgentConfig,
+    input: {
+      assetId?: string
+      name?: string
+      title?: string
+      description?: string
+      parent?: string
+      tags?: string[]
+      private?: boolean
+    },
+    idempotencyKey?: string,
+  ) {
+    const payload = { op: 'create_file', input }
+    const cached = this.checkIdempotency(agent, idempotencyKey, payload)
+    if (cached) return cached.body
+    if (!agent.permissions.createNote) this.deny(agent, 'file.create', 'note', '', 403, 'FORBIDDEN', '無權放入檔案')
+    if (input.private && !agent.permissions.createPrivate) {
+      this.deny(agent, 'file.create_private', 'note', '', 403, 'FORBIDDEN', '無權建立私密檔案')
+    }
+    const parent = input.parent || ''
+    if (parent) {
+      const folder = this.requireVisibleNote(agent, parent, 'file.create', { allowFolder: true })
+      if (!folder.folder) throw new CoreError(422, 'INVALID_ARGUMENT', '檔案只能放在資料夾或根目錄')
+    } else if (agent.allowedFolders.length > 0) {
+      this.deny(agent, 'file.create', 'note', '', 403, 'FORBIDDEN', '此 Agent 只能在授權資料夾內放入檔案')
+    }
+    const asset = this.requireUsableAsset(agent, String(input.assetId || ''))
+    if (input.name) asset.name = safeFileName(String(input.name))
+    const { items, added } = addFiles(this.lib.items, parent, [asset], actorOf(agent))
+    const n = added[0]
+    if (!n) throw new CoreError(409, 'DUPLICATE_FILE', '此位置已有內容相同的檔案')
+    if (input.title?.trim()) n.title = input.title.trim()
+    if (input.description) n.description = String(input.description)
+    if (Array.isArray(input.tags)) n.tags = [...new Set(input.tags.map((t) => String(t).trim()).filter(Boolean))]
+    n.private = Boolean(input.private)
+    return this.commitFile(agent, items, 'create_note', null, n, '放入檔案', 201, idempotencyKey, payload)
+  }
+
+  agentReplaceFile(
+    agent: AgentConfig,
+    fileId: string,
+    input: { assetId?: string; name?: string },
+    ifMatch?: string,
+    idempotencyKey?: string,
+  ) {
+    const payload = { op: 'replace_file', fileId, input, ifMatch }
+    const cached = this.checkIdempotency(agent, idempotencyKey, payload)
+    if (cached) return cached.body
+    const n = this.requireVisibleNote(agent, fileId, 'file.replace')
+    if (!n.file) throw new CoreError(422, 'NOT_A_FILE', '此項目不是檔案')
+    this.assertCanEditNote(agent, n, 'file.replace')
+    if (ifMatch && ifMatch !== n.revision) {
+      throw new CoreError(412, 'PRECONDITION_FAILED', '檔案修訂版本已過期，請重新讀取後再修改', true)
+    }
+    const asset = this.requireUsableAsset(agent, String(input.assetId || ''))
+    if (input.name) asset.name = safeFileName(String(input.name))
+    const items = change(this.lib.items, n.id, replacedFile(n, asset), actorOf(agent))
+    const after = items.find((x) => x.id === n.id)!
+    return this.commitFile(agent, items, 'update_note', n, after, '取代檔案內容', 200, idempotencyKey, payload)
+  }
+
+  private commitFile(
+    agent: AgentConfig,
+    items: Entry[],
+    op: 'create_note' | 'update_note',
+    before: Entry | null,
+    after: Entry,
+    summary: string,
+    status: number,
+    idempotencyKey: string | undefined,
+    payload: unknown,
+  ) {
+    const batchId = uid()
+    const nextLib = { ...this.lib, items }
+    this.store.save(nextLib, { actor: actorOf(agent), summary, batchId })
+    this.lib = nextLib
+    this.bumpVersion()
+    this.scheduleAutoSync()
+    this.recordSingleBatch(agent, batchId, op, after.id, before && structuredClone(before), after)
+    this.audit(actorOf(agent), before ? 'file.replace' : 'file.create', 'note', after.id, 'ok', batchId, summary)
+    const result = {
+      batchId,
+      revision: after.revision,
+      file:
+        after.private && !agent.permissions.readPrivate
+          ? { id: after.id, revision: after.revision, private: true }
+          : projectNoteForAgent(this.store.secret, agent, this.lib.items, after),
+    }
+    this.recordIdempotency(agent, idempotencyKey, payload, status, result)
+    return result
   }
 
   agentCreateNote(
@@ -1600,7 +1795,7 @@ export class CoreService {
     }
     const parentId = input.parent || ''
     if (parentId) {
-      this.requireVisibleNote(agent, parentId, 'note.create', { allowFolder: true })
+      this.requireNoteParent(agent, parentId, 'note.create')
     } else if (agent.allowedFolders.length > 0) {
       this.deny(agent, 'note.create', 'note', '', 403, 'FORBIDDEN', '此 Agent 只能在授權資料夾內建立筆記')
     }
@@ -1665,6 +1860,7 @@ export class CoreService {
     noteId: string,
     input: {
       title?: string
+      description?: string
       parent?: string
       tags?: string[]
       fav?: boolean
@@ -1701,13 +1897,20 @@ export class CoreService {
     if (input.parent !== undefined) {
       if (input.parent) this.requireVisibleNote(agent, input.parent, 'note.move', { allowFolder: true })
       if (!canMove(this.lib.items, n, input.parent)) {
-        throw new CoreError(409, 'CONFLICT', '無法移動筆記至指定位置')
+        throw new CoreError(409, 'CONFLICT', '無法移動至指定位置')
+      }
+      if (n.file && !input.parent && agent.allowedFolders.length > 0) {
+        this.deny(agent, 'note.move', 'note', noteId, 403, 'FORBIDDEN', '此 Agent 只能在授權資料夾內移動檔案')
       }
     }
 
     const before = structuredClone(n)
     const patchData: Partial<Entry> = {}
     if (input.title !== undefined) patchData.title = input.title
+    if (input.description !== undefined) {
+      if (!n.file) throw new CoreError(422, 'INVALID_ARGUMENT', '只有檔案可以設定說明')
+      patchData.description = String(input.description)
+    }
     if (input.parent !== undefined) patchData.parent = input.parent
     if (input.tags !== undefined) patchData.tags = [...new Set(input.tags.map((t) => String(t).trim()).filter(Boolean))]
     if (input.fav !== undefined) patchData.fav = input.fav
@@ -1798,6 +2001,7 @@ export class CoreService {
     if (cached) return cached.body
 
     const n = this.requireVisibleNote(agent, noteId, 'block.edit')
+    this.assertIsNote(n)
     this.assertCanEditNote(agent, n, 'block.edit')
 
     const idx = n.blocks.findIndex((b) => b.id === blockId)
@@ -1956,6 +2160,9 @@ export class CoreService {
     if (cached) return cached.body
 
     const n = this.requireVisibleNote(agent, noteId, 'note.operations')
+    if (operations.some((o) => !['add_tags', 'remove_tags', 'set_property'].includes(String(o.op || o.action || '')))) {
+      this.assertIsNote(n)
+    }
     this.assertCanEditNote(agent, n, 'note.operations')
     if (ifMatch && ifMatch !== n.revision) {
       throw new CoreError(412, 'PRECONDITION_FAILED', '筆記修訂版本已過期', true)
@@ -2024,6 +2231,7 @@ export class CoreService {
       } else if (kind === 'merge_notes') {
         const sourceId = String(rawOp.sourceId || '')
         const src = this.requireVisibleNote(agent, sourceId, 'note.merge')
+        this.assertIsNote(src)
         this.assertCanEditNote(agent, src, 'note.merge')
         const srcPriv = src.private || src.blocks.some((b) => b.private || b.runs?.some((r) => r.privateId))
         if (srcPriv && !agent.permissions.readPrivate) {
@@ -2054,7 +2262,7 @@ export class CoreService {
     let nextItems = change(
       this.lib.items,
       n.id,
-      { blocks: normalize(blocks), tags, properties },
+      { blocks: n.file ? [] : normalize(blocks), tags, properties },
       actorOf(agent),
     )
     if (extraNotes.length) nextItems = [...nextItems, ...extraNotes]
@@ -2086,6 +2294,8 @@ export class CoreService {
     const rev = this.store.loadRevisions(noteId).find((r) => r.revision === revision)
     if (!rev) throw new CoreError(404, 'NOT_FOUND', '找不到指定版本')
 
+    this.assertRestorable(n, rev)
+
     // CRITICAL (A07): Restoring an older pre-private revision MUST NOT strip post-added privacy!
     if (wouldRestoreDropPrivacy(n, rev.snapshot) && !agent.permissions.unsetPrivate) {
       this.deny(
@@ -2103,6 +2313,8 @@ export class CoreService {
     const restored: Entry = {
       ...structuredClone(rev.snapshot),
       id: n.id,
+      ...(n.purgedContent ? { purgedContent: n.purgedContent } : {}),
+      parent: canMove(this.lib.items, n, rev.snapshot.parent) ? rev.snapshot.parent : n.parent,
       locked: Boolean(n.locked),
       updated: Date.now(),
       updatedBy: agent.name,
@@ -2301,7 +2513,7 @@ export class CoreService {
       const parent = String(op.payload.parent || '')
       if (parent) {
         const p = working.items.find((x) => x.id === parent)
-        if (!p || !canAgentSeeEntry(agent, working.items, p)) throw new CoreError(404, 'NOT_FOUND', '找不到目標父層')
+        if (!p || p.file || !canAgentSeeEntry(agent, working.items, p)) throw new CoreError(404, 'NOT_FOUND', '找不到目標父層')
       } else if (agent.allowedFolders.length > 0) {
         throw new CoreError(403, 'FORBIDDEN', '無權在根目錄建立筆記')
       }
@@ -2536,6 +2748,10 @@ export class CoreService {
           }
           if (cur.revision === item.after.revision) {
             nextItems.splice(curIdx, 1)
+            if (cur.file) {
+              const now = Date.now()
+              this.store.tombstones[cur.id] = { id: cur.id, deletedAt: now, purgedAt: now, revision: cur.revision }
+            }
           } else {
             // Subsequent edits exist -> keep the note with subsequent edits!
           }
@@ -2573,6 +2789,15 @@ export class CoreService {
         if (cur.deletedAt === item.after.deletedAt && item.before.deletedAt !== item.after.deletedAt) {
           merged.deletedAt = item.before.deletedAt
         }
+        if (
+          cur.file &&
+          item.before.file &&
+          cur.file.hash === item.after.file?.hash &&
+          item.before.file.hash !== item.after.file.hash
+        ) {
+          merged.file = { ...item.before.file }
+        }
+        if (cur.description === item.after.description) merged.description = item.before.description
         // Block-level merge-undo: revert blocks modified by this batch ONLY if untouched subsequently
         const beforeMap = new Map(item.before.blocks.map((b) => [b.id, b]))
         const afterMap = new Map(item.after.blocks.map((b) => [b.id, b]))
@@ -2597,7 +2822,7 @@ export class CoreService {
             merged.blocks.push({ ...structuredClone(bb), revision: uid() })
           }
         }
-        merged.blocks = normalize(merged.blocks)
+        merged.blocks = cur.file ? [] : normalize(merged.blocks)
         merged.updated = Date.now()
         merged.updatedBy = actor.name
         merged.revision = uid()
@@ -2790,6 +3015,7 @@ export class CoreService {
     const expanded = this.instantiateTemplateBlocks(tpl.blocks, now, actorOf(agent))
     if (opts.targetNoteId) {
       const target = this.requireVisibleNote(agent, opts.targetNoteId, 'template.apply')
+      this.assertIsNote(target)
       this.assertCanEditNote(agent, target, 'template.apply')
       const nextItems = change(
         this.lib.items,
@@ -2803,7 +3029,7 @@ export class CoreService {
       return projectNoteForAgent(this.store.secret, agent, this.lib.items, this.lib.items.find((x) => x.id === target.id)!)
     }
     const parentId = opts.parent || (agent.allowedFolders[0] || '')
-    if (parentId) this.requireVisibleNote(agent, parentId, 'template.apply', { allowFolder: true })
+    if (parentId) this.requireNoteParent(agent, parentId, 'template.apply')
     const created = entry(parentId, false, expandTemplateTokens(tpl.titleTemplate || tpl.name, now), actorOf(agent))
     created.tags = [...(tpl.tags || [])]
     created.blocks = expanded
@@ -2854,7 +3080,7 @@ export class CoreService {
       openapi: '3.1.0',
       info: {
         title: 'My EHome Local Core API',
-        version: '0.4.0',
+        version: '0.5.0',
         description:
           'Local-first, agent-friendly 個人多媒體筆記應用程式本機 REST API。所有端點僅監聽回環位址 (127.0.0.1)，並透過獨立 Bearer Token 執行細粒度隱私與權限投影。',
       },
@@ -2898,7 +3124,9 @@ export class CoreService {
         '/notes/{id}/operations': {
           post: { summary: '批次對單篇筆記套用定位操作（append、prepend、insert_before、insert_after、delete_block、add_tags、set_property、link_notes、duplicate、merge_notes、split_note）' },
         },
-        '/assets': { post: { summary: '上傳附件（JSON base64 或原始位元組）' } },
+        '/files': { post: { summary: '將已上傳的 assetId 放成獨立檔案（可指定 parent、title、description、tags、private）' } },
+        '/files/{id}/content': { put: { summary: '以已上傳的 assetId 取代檔案內容並保留嵌入（支援 If-Match）' } },
+        '/assets': { post: { summary: '上傳附件。大檔案請以原始位元組串流並在 X-Filename 提供檔名，JSON base64 上限 25 MB' } },
         '/assets/{id}': { get: { summary: '讀取可見附件中繼資料' } },
         '/assets/{id}/content': { get: { summary: '下載可見附件原檔（私密附件回傳 404）' } },
         '/notes/{id}/revisions': { get: { summary: '列出筆記歷史版本（需 readHistory 權限）' } },

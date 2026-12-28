@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto'
 import {
   blockRuns,
+  entryAssets,
   runsToHtml,
   runsToText,
   uid,
@@ -34,7 +35,11 @@ export type ProjectedEmbed = {
   status: 'ok' | 'deleted' | 'unauthorized'
   title?: string
   blocks?: ProjectedBlock[]
+  file?: ProjectedFile
+  description?: string
 }
+
+export type ProjectedFile = { id: string; name: string; mime: string; size?: number }
 
 export type ProjectedBlock = {
   id: string
@@ -65,6 +70,9 @@ export type ProjectedBlock = {
 
 export type ProjectedNote = {
   id: string
+  kind: 'folder' | 'note' | 'file'
+  file?: ProjectedFile
+  description?: string
   folder: boolean
   title: string
   displayTitle: string
@@ -162,6 +170,12 @@ export function canAgentSeeEntry(
   return true
 }
 
+function projectFile(n: Entry): { file?: ProjectedFile; description?: string } {
+  if (!n.file) return {}
+  const { hash, name, mime, size } = n.file
+  return { file: { id: hash, name, mime, size }, ...(n.description ? { description: n.description } : {}) }
+}
+
 function blockContainsVisibleAsset(b: Block, hash: string, canReadPrivate: boolean): boolean {
   if (b.private && !canReadPrivate) return false
   if (b.asset?.hash === hash) return true
@@ -184,11 +198,22 @@ export function canAgentSeeAsset(
   for (const n of items) {
     if (n.folder) continue
     if (!canAgentSeeEntry(agent, items, n)) continue
+    if (n.file?.hash === hash) return true
     for (const b of n.blocks) {
       if (blockContainsVisibleAsset(b, hash, agent.permissions.readPrivate)) return true
     }
   }
   return false
+}
+
+/**
+ * Agent 可否把這份原檔放進筆記或檔案。只被無權查看的項目使用時一律拒絕，
+ * 避免以先前得知的雜湊繞過後來加上的私密或授權限制。
+ */
+export function canAgentUseAsset(agent: AgentConfig, items: Entry[], hash: string): boolean {
+  return (
+    canAgentSeeAsset(agent, items, hash) || !items.some((n) => entryAssets(n).some((a) => a.hash === hash))
+  )
 }
 
 export function projectBlockForAgent(
@@ -284,6 +309,25 @@ export function projectBlockForAgent(
         target: null,
         targetBlockId: null,
         embedded: { status: 'unauthorized' },
+        ...(target.file
+          ? {
+              placeholder: formatPlaceholder(
+                'file',
+                placeholderToken(secret, agent.id, note.id, b.id, b.revision, 'embed'),
+              ),
+            }
+          : {}),
+      }
+    }
+    if (target.file) {
+      const title = projectedDisplayTitle(secret, agent, items, target)
+      return {
+        ...base,
+        private: Boolean(b.private),
+        target: target.id,
+        targetBlockId: null,
+        targetTitle: title,
+        embedded: { status: 'ok', title, blocks: [], ...projectFile(target) },
       }
     }
     const sourceBlocks = b.targetBlockId
@@ -377,6 +421,7 @@ export function projectedDisplayTitle(
   note: Entry,
 ): string {
   if (note.title.trim()) return note.title.trim()
+  if (note.file) return note.file.name
   for (const b of note.blocks) {
     const pb = projectBlockForAgent(secret, agent, items, note, b)
     const first = pb.text?.trim().split('\n')[0]?.slice(0, 60)
@@ -397,6 +442,8 @@ export function projectNoteForAgent(
   const displayTitle = projectedDisplayTitle(secret, agent, items, note)
   return {
     id: note.id,
+    kind: note.folder ? 'folder' : note.file ? 'file' : 'note',
+    ...projectFile(note),
     folder: note.folder,
     title: note.title,
     displayTitle,
@@ -426,6 +473,8 @@ export function renderProjectedNote(note: ProjectedNote, format: NoteFormat): un
     return {
       id: note.id,
       title: note.displayTitle,
+      kind: note.kind,
+      ...(note.file ? { file: note.file, description: note.description } : {}),
       revision: note.revision,
       locked: note.locked,
       archived: note.archived,
@@ -450,11 +499,15 @@ export function renderProjectedNote(note: ProjectedNote, format: NoteFormat): un
   if (format === 'markdown') {
     const lines: string[] = []
     if (note.title.trim()) lines.push(`# ${note.title.trim()}`, '')
+    if (note.file) {
+      if (note.description) lines.push(note.description, '')
+      lines.push(`[${note.file.name}](asset:${note.file.id})`)
+    }
     let num = 0
     for (const b of note.blocks) {
       num = b.type === 'number' ? num + 1 : 0
       const indent = '  '.repeat(b.depth)
-      if (b.private && b.placeholder) {
+      if (b.placeholder) {
         lines.push(b.placeholder)
         continue
       }
@@ -500,12 +553,14 @@ export function renderProjectedNote(note: ProjectedNote, format: NoteFormat): un
   // text format
   const lines: string[] = []
   if (note.title.trim()) lines.push(note.title.trim())
+  if (note.file) lines.push(note.file.name, ...(note.description ? [note.description] : []))
   for (const b of note.blocks) {
     if (b.placeholder) lines.push(b.placeholder)
     else if (b.type === 'date') lines.push(b.dateValue || b.text || '')
     else if (b.type === 'location') lines.push([b.location?.name, b.location?.address].filter(Boolean).join(' '))
     else if (b.type === 'embed') {
       if (b.embedded?.status === 'ok') {
+        if (b.embedded.file) lines.push([b.embedded.title, b.embedded.description].filter(Boolean).join(' '))
         for (const eb of b.embedded.blocks || []) lines.push(eb.placeholder || eb.text || '')
       } else if (b.embedded?.status === 'deleted') {
         lines.push('[來源已刪除]')

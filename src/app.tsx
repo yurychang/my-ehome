@@ -8,6 +8,9 @@ import {
   FolderPlus,
   FilePlus2,
   FileText,
+  FilePlus,
+  FileDown,
+  RefreshCw,
   Plus,
   Clock3,
   Settings,
@@ -71,6 +74,15 @@ import {
   restore,
   canMove,
   displayBlockText,
+  addFiles,
+  below,
+  canOpenExternally,
+  embeddersOf,
+  fileName,
+  formatBytes,
+  replacedFile,
+  GITHUB_ASSET_LIMIT,
+  type Asset,
   type AgentPermissions,
   type AgentSummary,
   type AuditEntry,
@@ -93,6 +105,7 @@ import {
   type TemplateItem,
 } from './model'
 import { Editor } from './editor'
+import { FileIcon, FileView, droppedFiles, isMissing, reason } from './file-view'
 import { SyncTab, ExchangeTab } from './sync-ui'
 import {
   CompoundSearchBox,
@@ -350,6 +363,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     splitNote = p.splitNoteId ? get(p.splitNoteId) : undefined,
     target = get(subject),
     ctx = get(menu?.id || '')
+  const doomed = dialog === '永久刪除' ? dead.find((x) => x.id === subject) : undefined
+  const embedders = doomed ? embeddersOf(live, below(items, doomed.id)) : []
   const openTabs = (p.openTabs || []).filter((id) => Boolean(get(id)))
   if (n && !openTabs.includes(n.id)) openTabs.push(n.id)
   const splitTabs = (p.splitTabs || []).filter(id => Boolean(get(id)))
@@ -391,7 +406,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   function busy(promise: Promise<void>) {
     jobs.current.add(promise)
     promise
-      .catch(() => warn('無法處理檔案，請確認檔案權限與可用空間。'))
+      .catch((err) => warn(reason(err) || '無法處理檔案，請確認檔案權限與可用空間。'))
       .finally(() => jobs.current.delete(promise))
   }
 
@@ -589,6 +604,97 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     }
   }
 
+  const filePicker = useRef<HTMLInputElement>(null)
+  const picked = useRef<(files: File[]) => void>(() => {})
+  function pickFiles(multiple: boolean, done: (files: File[]) => void) {
+    picked.current = done
+    filePicker.current!.multiple = multiple
+    filePicker.current!.click()
+  }
+
+  function warnLocalOnly(assets: Asset[]) {
+    if (syncStatus?.provider !== 'github') return
+    const large = assets.filter((a) => (a.size || 0) > GITHUB_ASSET_LIMIT).map((a) => a.name)
+    if (large.length) toast.info(`超過 GitHub 的 50 MB 限制，原檔只保留在這台裝置，沒有雲端副本: ${large.join('、')}`)
+  }
+
+  function placeFiles(target: string, assets: Asset[], isPrivate = false) {
+    const l = latest.current
+    const { items: next, added, skipped, parent } = addFiles(l.items, target, assets)
+    if (isPrivate) for (const x of added) x.private = true
+    if (added.length) {
+      const visible = new Set(['筆記', parent])
+      commit({ items: next, prefs: { ...l.prefs, collapsed: l.prefs.collapsed.filter((k) => !visible.has(k)) } })
+      const where = next.find((x) => x.id === parent)
+      toast.success(`已將 ${added.length} 個檔案放入${where ? `「${label(where, privacyMode)}」` : '根目錄'}`)
+      warnLocalOnly(added.map((x) => x.file!))
+    }
+    if (skipped.length) toast.info(`同一位置已有相同內容，已略過: ${skipped.map((a) => a.name).join('、')}`)
+  }
+
+  function dropFiles(target: string, files: File[], folders: string[] = []) {
+    if (folders.length) warn(`尚不支援放入整個資料夾: ${folders.join('、')}`)
+    if (!files.length) return
+    busy(
+      (async () => {
+        const assets: Asset[] = []
+        const failed: string[] = []
+        if (files.reduce((sum, f) => sum + f.size, 0) > 200 * 1024 * 1024) toast.info('正在複製檔案，完成後會顯示在樹上。')
+        for (const f of files) {
+          try {
+            assets.push(await home.addFile(f))
+          } catch (err) {
+            failed.push(`${f.name}: ${reason(err)}`)
+          }
+        }
+        placeFiles(target, assets)
+        if (failed.length) warn('部分檔案無法放入。' + failed.join('；'))
+      })(),
+    )
+  }
+
+  function replaceContent(id: string) {
+    pickFiles(false, ([file]) => {
+      busy(
+        (async () => {
+          const asset = await home.addFile(file)
+          const cur = latest.current.items.find((x) => x.id === id && !x.deletedAt)
+          if (!cur?.file || cur.locked) throw Error('檔案已鎖定或刪除，無法取代內容')
+          if (cur.file.hash === asset.hash) {
+            toast.info('內容相同，未變更')
+            return
+          }
+          patch(id, replacedFile(cur, asset))
+          toast.success('已取代檔案內容，舊版保留在歷史中')
+          warnLocalOnly([asset])
+        })(),
+      )
+    })
+  }
+
+  /** 附件的私密範圍可能來自區塊或上層筆記，轉存到資料夾後仍須維持。 */
+  function saveAsFile(note: Entry, asset: Asset, isPrivate: boolean) {
+    const inherited = path(note).some((x) => !x.folder && x.private)
+    placeFiles(note.id, [asset], isPrivate || inherited)
+  }
+
+  function restoreInPlace(id: string) {
+    const l = latest.current
+    commit({ ...l, items: restore(l.items, id) })
+  }
+
+  function purge(id: string) {
+    const l = latest.current
+    const ids = below(l.items, id)
+    commit({ ...l, items: l.items.filter((x) => !(ids.has(x.id) && x.deletedAt)) })
+    close()
+  }
+
+  async function downloadAsset(hash: string) {
+    await home.syncDownloadAsset(hash)
+    await refreshAdminData()
+  }
+
   function move(x: Entry, parent: string, before?: Entry, after = false) {
     if (!canMove(items, x, parent)) return
     let next = change(items, x.id, { parent, pinned: before?.pinned ?? x.pinned })
@@ -626,7 +732,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     commit({ items: all, prefs: { ...p, current: current?.id || '' } })
     show('')
     close()
-    toast.success(x.folder ? '資料夾已移至垃圾桶' : '筆記已移至垃圾桶')
+    toast.success((x.folder ? '資料夾' : x.file ? '檔案' : '筆記') + '已移至垃圾桶')
   }
 
   function undoDelete(x: Entry) {
@@ -756,6 +862,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         if (x.folder) return
         draggedNote.current = x.id
         e.dataTransfer.setData('application/x-ehome-note', x.id)
+        if (x.file) e.dataTransfer.setData('application/x-ehome-file', x.id)
       },
       onDragEnd() {
         draggedNote.current = ''
@@ -771,10 +878,14 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
 
   function paneTarget(pane: 'main' | 'split') {
     if (!splitNote) return {}
+    // 檔案拖到筆記內文代表嵌入，交由編輯器處理
+    const embedding = (e: React.DragEvent) =>
+      Boolean(get(draggedNote.current)?.file && (e.target as Element).closest?.('.blocks'))
     return {
       'data-drop': dropPane === pane || undefined,
       onDragOverCapture(e: React.DragEvent) {
         if (!draggedNote.current) return
+        if (embedding(e)) return setDropPane('')
         e.preventDefault()
         e.stopPropagation()
         e.dataTransfer.dropEffect = 'copy'
@@ -785,7 +896,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       },
       onDropCapture(e: React.DragEvent) {
         const note = get(draggedNote.current)
-        if (!note || note.folder) return
+        if (!note || note.folder || embedding(e)) return
         e.preventDefault()
         e.stopPropagation()
         drag.current = ''
@@ -803,6 +914,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
     menuSet({ id, create: true, x: rect.left, y: Math.min(rect.bottom, innerHeight - 96) })
     requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.createMenu button')?.focus())
   }
+
+  const hasFiles = (e: React.DragEvent) => !drag.current && e.dataTransfer.types.includes('Files')
 
   function treeDrop(e: React.DragEvent, x: Entry) {
     const moving = get(drag.current)
@@ -840,6 +953,12 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             e.dataTransfer.setData('application/x-ehome-tree', x.id)
           }}
           onDragOver={(e) => {
+            if (hasFiles(e)) {
+              e.preventDefault()
+              e.stopPropagation()
+              overSet(x.id + ':inside')
+              return
+            }
             const target = treeDrop(e, x)
             if (target) e.preventDefault()
             overSet(target ? x.id + ':' + target.zone : '')
@@ -852,6 +971,13 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           }}
           onDrop={(e) => {
             e.preventDefault()
+            if (hasFiles(e)) {
+              e.stopPropagation()
+              overSet('')
+              const { files, folders } = droppedFiles(e.dataTransfer)
+              dropFiles(x.id, files, folders)
+              return
+            }
             const target = treeDrop(e, x)
             if (target) move(target.moving, target.parent, target.zone === 'inside' ? undefined : x, target.zone === 'after')
             draggedNote.current = ''
@@ -870,7 +996,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               toggle(x.id)
               if (e.detail) editorFocus.current?.focus({ preventScroll: true })
             }}>
-            {x.folder ? (expanded ? <FolderOpen className="folderIcon" /> : <Folder className="folderIcon" />) : x.pageMeta?.icon && !(privacyMode && x.private) ? <span className="treeIcon">{x.pageMeta.icon}</span> : <FileText />}
+            {x.folder ? (expanded ? <FolderOpen className="folderIcon" /> : <Folder className="folderIcon" />) : x.pageMeta?.icon && !(privacyMode && x.private) ? <span className="treeIcon">{x.pageMeta.icon}</span> : x.file ? <FileIcon asset={x.file} /> : <FileText />}
             <span>{label(x, privacyMode)}</span>
             {x.private && <Shield className="tinyIcon" />}
             {x.locked && <Lock className="tinyIcon" />}
@@ -892,6 +1018,28 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
         )}
       </div>
     )
+  }
+
+  function fileView(x: Entry) {
+    return (
+      <FileView
+        key={x.id}
+        n={x}
+        state={syncStatus?.assetStates[x.file!.hash]}
+        privacyMode={privacyMode}
+        busy={busy}
+        onPatch={(data) => patch(x.id, data)}
+        onReplace={() => replaceContent(x.id)}
+        onDownload={downloadAsset}
+      />
+    )
+  }
+
+  /** 刪除單一舊版的原檔。版本紀錄保留，之後無法還原該版內容。 */
+  function purgeVersion(x: Entry, asset: Asset) {
+    const again = syncStatus?.provider === 'github' ? ' GitHub 的提交歷史仍會保留內容。' : ''
+    if (!window.confirm(`刪除舊版原檔「${asset.name}」(${formatBytes(asset.size)})？刪除後無法還原此版本。${again}`)) return
+    patch(x.id, { purgedContent: [...new Set([...(x.purgedContent || []), asset.hash])] })
   }
 
   function openTemplates(start: 'list' | 'blank' | 'copy' = 'list') {
@@ -966,7 +1114,26 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             <Search />
             搜尋筆記<kbd>Ctrl K</kbd>
           </button>
-          <nav hidden={showingList} aria-label="筆記樹">
+          <nav
+            hidden={showingList}
+            aria-label="筆記樹"
+            className={over === 'root:inside' ? 'fileDrop' : ''}
+            onDragOver={(e) => {
+              if (!hasFiles(e)) return
+              e.preventDefault()
+              overSet('root:inside')
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node)) overSet('')
+            }}
+            onDrop={(e) => {
+              if (!hasFiles(e)) return
+              e.preventDefault()
+              overSet('')
+              const { files, folders } = droppedFiles(e.dataTransfer)
+              dropFiles('', files, folders)
+            }}
+          >
             <button
               className={panel === '最近開啟' ? 'wide active' : 'wide'}
               onClick={() => show(panel === '最近開啟' ? '' : '最近開啟')}
@@ -1006,7 +1173,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                       title={label(x, privacyMode)}
                       onClick={() => go(x.id)}
                     >
-                      <FileText />
+                      {x.file ? <FileIcon asset={x.file} /> : <FileText />}
                       <span>{label(x, privacyMode)}</span>
                     </button>
                   )),
@@ -1067,6 +1234,9 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                     <button title="還原" onClick={() => undoDelete(x)}>
                       <ArchiveRestore />
                     </button>
+                    <button className="danger" title="永久刪除" onClick={() => open('永久刪除', x.id)}>
+                      <X />
+                    </button>
                   </div>
                 ) : (
                   <button
@@ -1084,6 +1254,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                         ? '資料夾'
                         : privacyMode && x.private
                           ? '私密內容已遮蔽'
+                          : x.file
+                          ? [formatBytes(x.file.size), x.description].filter(Boolean).join(' · ')
                           : x.blocks
                               .map((b) => displayBlockText(b, privacyMode))
                               .join(' ')
@@ -1346,18 +1518,18 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                   style={{ background: n.pageMeta.cover.value }}
                 />
               )}
-              <article className={n.pageMeta?.fullWidth ? 'fullWidth' : ''}>
+              <article className={n.pageMeta?.fullWidth || n.file ? 'fullWidth' : ''}>
                 <div className="titleRow">
                   {n.pageMeta?.icon && !(privacyMode && n.private) && (
                     <div className="pageIcon">{n.pageMeta.icon}</div>
                   )}
                   {privacyMode && n.private ? (
-                    <div className="title maskedTitle">私密筆記（已遮蔽）</div>
+                    <div className="title maskedTitle">{label(n, true)}（已遮蔽）</div>
                   ) : (
                     <input
-                      aria-label="筆記標題"
+                      aria-label={n.file ? '檔案名稱' : '筆記標題'}
                       className="title"
-                      placeholder="未命名筆記"
+                      placeholder={n.file?.name || '未命名筆記'}
                       value={n.title}
                       title={n.title}
                       onBlur={(e) => {
@@ -1365,7 +1537,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                       }}
                       onChange={(e) => patch(n.id, { title: e.target.value })}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && !n.file) {
                           const first = document.querySelector<HTMLElement>('main .rich')
                           if (!first) {
                             patch(n.id, { blocks: [block(), ...n.blocks] })
@@ -1388,10 +1560,12 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                     <Tag />
                     {n.tags.length ? '編輯標籤' : '加入標籤'}
                   </button>
-                  <button popoverTarget="pageStyle" className="styleTrigger">
-                    <SlidersHorizontal />
-                    頁面樣式
-                  </button>
+                  {!n.file && (
+                    <button popoverTarget="pageStyle" className="styleTrigger">
+                      <SlidersHorizontal />
+                      頁面樣式
+                    </button>
+                  )}
                 </div>
                 <div id="pageStyle" popover="auto">
                   <PageStyleControls
@@ -1424,26 +1598,21 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                       ))}
                   </div>
                 )}
-                <Editor
+                {n.file ? fileView(n) : <Editor
                   key={n.id}
                   note={n}
                   items={items}
                   hide={p.hideDone}
                   privacyMode={privacyMode}
                   fixedToolbar={Boolean(p.fixedToolbar)}
-                  missingAssets={syncStatus?.missingAssets || []}
-                  onDownloadAsset={async (hash) => {
-                    try {
-                      await home.syncDownloadAsset(hash)
-                      await refreshAdminData()
-                    } catch (e) {
-                      warn(e instanceof Error ? e.message : '無法下載附件，請確認連線狀態。')
-                    }
-                  }}
+                  assetStates={syncStatus?.assetStates}
+                  onDownloadAsset={downloadAsset}
+                  onRestore={restoreInPlace}
+                  onSaveAsFile={(asset, isPrivate) => saveAsFile(n, asset, isPrivate)}
                   go={go}
                   update={(id, blocks) => patch(id, { blocks })}
                   busy={busy}
-                />
+                />}
                 {children(n.id).map((x) => (
                   <button className="childPage" key={x.id} onClick={() => go(x.id)}>
                     <FileText />
@@ -1458,26 +1627,29 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 <div key={splitNote.id} className={`splitPaneBody font-${splitNote.pageMeta?.font || p.fontFamily || 'sans'} size-${splitNote.pageMeta?.fontSize || p.fontSize || 'md'}`}>
                   <article>
                     {privacyMode && splitNote.private ? (
-                      <div className="title maskedTitle">私密筆記（已遮蔽）</div>
+                      <div className="title maskedTitle">{label(splitNote, true)}（已遮蔽）</div>
                     ) : <input
-                      aria-label="分割筆記標題"
+                      aria-label={splitNote.file ? '分割檔案名稱' : '分割筆記標題'}
                       className="title"
-                      placeholder="未命名筆記"
+                      placeholder={splitNote.file?.name || '未命名筆記'}
                       value={splitNote.title}
                       onChange={(e) => patch(splitNote.id, { title: e.target.value })}
                     />}
-                    <Editor
+                    {splitNote.file ? fileView(splitNote) : <Editor
                       key={'split-' + splitNote.id}
                       note={splitNote}
                       items={items}
                       hide={p.hideDone}
                       privacyMode={privacyMode}
                       fixedToolbar={Boolean(p.fixedToolbar)}
-                      missingAssets={syncStatus?.missingAssets || []}
+                      assetStates={syncStatus?.assetStates}
+                      onDownloadAsset={downloadAsset}
+                      onRestore={restoreInPlace}
+                      onSaveAsFile={(asset, isPrivate) => saveAsFile(splitNote, asset, isPrivate)}
                       go={openSplit}
                       update={(id, blocks) => patch(id, { blocks })}
                       busy={busy}
-                    />
+                    />}
                   </article>
                 </div>
               </section>
@@ -1497,7 +1669,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
       {panel === '資訊' && n && (
         <div className="info">
           <header>
-            <strong>筆記資訊</strong>
+            <strong>{n.file ? '檔案資訊' : '筆記資訊'}</strong>
             <button onClick={() => show('')}>
               <X />
             </button>
@@ -1507,9 +1679,16 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             ['修改者', n.updatedBy || 'Peter'],
             ['建立', shortTime(n.created)],
             ['修改', shortTime(n.updated)],
-            ['字數', n.blocks.reduce((s, b) => s + b.text.length, 0)],
-            ['區塊', n.blocks.length],
-            ['附件', n.blocks.filter((b) => b.asset).length],
+            ...(n.file
+              ? [
+                  ['大小', formatBytes(n.file.size)],
+                  ['類型', n.file.mime],
+                ]
+              : [
+                  ['字數', n.blocks.reduce((s, b) => s + b.text.length, 0)],
+                  ['區塊', n.blocks.length],
+                  ['附件', n.blocks.filter((b) => b.asset).length],
+                ]),
           ].map(([k, v]) => (
             <p key={k}>
               {k}
@@ -1519,7 +1698,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
           <div className="infoActions">
             <button onClick={() => patch(n.id, { locked: !n.locked })}>
               {n.locked ? <Unlock /> : <Lock />}
-              {n.locked ? '解除鎖定' : '鎖定筆記'}
+              {n.locked ? '解除鎖定' : n.file ? '鎖定檔案' : '鎖定筆記'}
             </button>
             <button onClick={() => patch(n.id, { private: !n.private })}>
               {n.private ? <ShieldOff /> : <Shield />}
@@ -1527,14 +1706,16 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             </button>
             <button onClick={() => open('移動')}>
               <ArrowRightLeft />
-              移動筆記
+              {n.file ? '移動檔案' : '移動筆記'}
             </button>
-            <button
-              onClick={() => openTemplates('copy')}
-            >
-              <LayoutTemplate />
-              另存為範本
-            </button>
+            {!n.file && (
+              <button
+                onClick={() => openTemplates('copy')}
+              >
+                <LayoutTemplate />
+                另存為範本
+              </button>
+            )}
             {syncConfig && syncConfig.provider !== 'none' && (
               <button
                 onClick={async () => {
@@ -1556,7 +1737,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               <Link2 />
               反向連結 ({backlinks.length})
             </h4>
-            {!backlinks.length && <small>尚無其他筆記連結或嵌入本篇</small>}
+            {!backlinks.length && <small>尚無其他筆記連結或嵌入{n.file ? '此檔案' : '本篇'}</small>}
             {backlinks.map((bl) => (
               <button
                 key={bl.sourceNoteId + bl.blockId + bl.kind}
@@ -1582,19 +1763,34 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               版本歷史 ({revisions.length})
             </h4>
             {!revisions.length && <small>尚無版本紀錄</small>}
-            {revisions.slice(0, 20).map((rev, idx) => (
+            {(n.file ? revisions : revisions.slice(0, 20)).map((rev, idx) => {
+              const old = rev.snapshot.file
+              const purged = Boolean(old && n.purgedContent?.includes(old.hash))
+              return (
               <div className="revItem" key={rev.revision}>
                 <div>
                   <strong>{rev.summary}</strong>
                   <small>
                     {rev.actor.name} · {when(rev.at)}
                   </small>
+                  {old && (
+                    <small>
+                      {!(privacyMode && n.private) && old.name} · {formatBytes(old.size)}
+                      {purged && ' · 原檔已刪除'}
+                    </small>
+                  )}
                   {privacyMode && (rev.snapshot.private || rev.snapshot.blocks.some((b) => b.private || b.runs?.some((r) => r.privateId))) && (
                     <small>（隱私模式已遮蔽內容）</small>
                   )}
                 </div>
-                {idx > 0 && (
+                {old && !purged && old.hash !== n.file?.hash && (
+                  <button className="danger" title="刪除此舊版的原檔" disabled={n.locked} onClick={() => purgeVersion(n, old)}>
+                    <Trash2 />
+                  </button>
+                )}
+                {idx > 0 && !purged && (
                   <button
+                    disabled={Boolean(n.file && n.locked)}
                     title="還原此版本（建立新修訂）"
                     onClick={async () => {
                       try {
@@ -1602,8 +1798,8 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                         replaceLibrary(updatedLib)
                         const nextRevs = await home.revisions(n.id)
                         setRevisions(nextRevs)
-                      } catch {
-                        warn('無法還原指定版本。')
+                      } catch (err) {
+                        warn(reason(err) || '無法還原指定版本。')
                       }
                     }}
                   >
@@ -1611,14 +1807,27 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                   </button>
                 )}
               </div>
-            ))}
+              )
+            })}
           </div>
         </div>
       )}
+      <input
+        ref={filePicker}
+        type="file"
+        hidden
+        aria-label="選擇檔案"
+        onChange={(e) => {
+          const files = [...(e.target.files || [])]
+          e.target.value = ''
+          if (files.length) picked.current(files)
+        }}
+      />
       {menu?.create && (
         <div className="float options createMenu" style={{left: menu.x, top: menu.y}}>
           <button onClick={() => add(menu.id)}><FilePlus2 />新增筆記</button>
           <button onClick={() => open('新增資料夾', menu.id)}><FolderPlus />新增資料夾</button>
+          <button onClick={() => { const target = menu.id; close(); pickFiles(true, (files) => dropFiles(target, files)) }}><FilePlus />放入檔案</button>
         </div>
       )}
       {ctx && menu && !menu.create && (
@@ -1637,10 +1846,33 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               在獨立視窗開啟
             </button>
           )}
-          <button onClick={() => add(ctx.id)}>
-            <FilePlus2 />
-            {ctx.folder ? '新增筆記' : '新增子頁面'}
-          </button>
+          {ctx.file ? (
+            <>
+              <button
+                disabled={isMissing(syncStatus?.assetStates[ctx.file.hash]) || !canOpenExternally(fileName(ctx))}
+                onClick={() => { close(); busy(home.openFile({ ...ctx.file!, name: fileName(ctx) })) }}
+              >
+                <FolderOpen />
+                用預設程式開啟
+              </button>
+              <button
+                disabled={isMissing(syncStatus?.assetStates[ctx.file.hash])}
+                onClick={() => { close(); busy(home.download({ ...ctx.file!, name: fileName(ctx) })) }}
+              >
+                <FileDown />
+                另存新檔
+              </button>
+              <button disabled={ctx.locked} onClick={() => { close(); replaceContent(ctx.id) }}>
+                <RefreshCw />
+                取代內容
+              </button>
+            </>
+          ) : (
+            <button onClick={() => add(ctx.id)}>
+              <FilePlus2 />
+              {ctx.folder ? '新增筆記' : '新增子頁面'}
+            </button>
+          )}
           {ctx.folder && (
             <button onClick={() => open('新增資料夾', ctx.id)}>
               <FolderPlus />
@@ -1655,7 +1887,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
             <ArrowRightLeft />
             移動
           </button>
-          {!ctx.folder && (
+          {!ctx.folder && !ctx.file && (
             <button onClick={() => duplicate(ctx)}>
               <Copy />
               複製筆記
@@ -1689,7 +1921,7 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 }}
               >
                 {ctx.locked ? <Unlock /> : <Lock />}
-                {ctx.locked ? '解除鎖定' : '鎖定筆記'}
+                {ctx.locked ? '解除鎖定' : ctx.file ? '鎖定檔案' : '鎖定筆記'}
               </button>
               <button
                 onClick={() => {
@@ -1700,15 +1932,17 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                 <Archive />
                 {ctx.archived ? '取消封存' : '封存'}
               </button>
-              <button
-                onClick={() => {
-                  prefs({ hideDone: !p.hideDone })
-                  close()
-                }}
-              >
-                <Check />
-                {p.hideDone ? '顯示已完成' : '隱藏已完成'}
-              </button>
+              {!ctx.file && (
+                <button
+                  onClick={() => {
+                    prefs({ hideDone: !p.hideDone })
+                    close()
+                  }}
+                >
+                  <Check />
+                  {p.hideDone ? '顯示已完成' : '隱藏已完成'}
+                </button>
+              )}
             </>
           )}
           <hr />
@@ -2303,6 +2537,31 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                     </div>
                   </div>
                 )}
+                </div>
+              </>
+            )}
+            {dialog === '永久刪除' && doomed && (
+              <>
+                <p>
+                  「{label(doomed, privacyMode)}」及其歷史版本將永久刪除，無法還原。
+                  {syncStatus?.provider === 'github' && ' GitHub 的提交歷史仍會保留內容。'}
+                </p>
+                {embedders.length > 0 && (
+                  <>
+                    <p>以下 {embedders.length} 篇筆記仍嵌入它，刪除後會顯示「{doomed.file ? '檔案' : '來源'}已刪除」:</p>
+                    <ul className="purgeList">
+                      {embedders.map((x) => (
+                        <li key={x.id}>{label(x, privacyMode)}</li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+                <div className="dialogActions">
+                  <button onClick={close}>取消</button>
+                  <button className="danger" onClick={() => purge(doomed.id)}>
+                    <Trash2 />
+                    永久刪除
+                  </button>
                 </div>
               </>
             )}

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import {
   entry, label,
+  fileKind,
   types,
   type CompoundSearchFilter,
   type Entry,
@@ -30,6 +31,7 @@ import {
   type TemplateItem,
   type TypedPropertyValue,
 } from './model'
+import { reason } from './file-view'
 
 const EMPTY_DRAFT: QuickNoteDraft = {
   text: '',
@@ -80,7 +82,7 @@ export function QuickNotePane({
 
   const live = items.filter((x) => !x.deletedAt)
   const folders = live.filter((x) => x.folder)
-  const notes = live.filter((x) => !x.folder)
+  const notes = live.filter((x) => !x.folder && !x.file)
 
   useEffect(() => {
     void home
@@ -92,9 +94,11 @@ export function QuickNotePane({
       .catch(() => setLoaded(true))
   }, [])
 
-  const updateDraft = (patch: Partial<QuickNoteDraft>) => {
+  const updateDraft = (
+    patch: Partial<QuickNoteDraft> | ((prev: QuickNoteDraft) => Partial<QuickNoteDraft>),
+  ) => {
     setDraft((prev) => {
-      const next = { ...prev, ...patch, updatedAt: Date.now() }
+      const next = { ...prev, ...(typeof patch === 'function' ? patch(prev) : patch), updatedAt: Date.now() }
       unsaved.current = next
       clearTimeout(saveTimer.current)
       saveTimer.current = window.setTimeout(() => {
@@ -113,22 +117,17 @@ export function QuickNotePane({
 
   const attachFiles = async (files: File[]) => {
     if (!files.length) return
-    const added = await Promise.all(
-      files.map(async (f) => {
-        const asset = await home.add(f.name, new Uint8Array(await f.arrayBuffer()))
-        const kind: QuickNoteDraft['assets'][number]['kind'] = asset.mime.startsWith('image/')
-          ? 'image'
-          : asset.mime.startsWith('audio/')
-            ? 'audio'
-            : asset.mime.startsWith('video/')
-              ? 'video'
-              : asset.mime === 'application/pdf'
-                ? 'pdf'
-                : 'file'
-        return { kind, asset }
-      }),
-    )
-    updateDraft({ assets: [...draft.assets, ...added] })
+    const added: QuickNoteDraft['assets'] = []
+    for (const f of files) {
+      try {
+        const asset = await home.addFile(f)
+        added.push({ kind: fileKind(asset), asset })
+      } catch (err) {
+        toast.error(`${f.name}: ${reason(err)}`)
+      }
+    }
+    // 複製期間可能已繼續輸入，必須接在最新草稿之後
+    if (added.length) updateDraft((prev) => ({ assets: [...prev.assets, ...added] }))
   }
 
   const toggleRecording = async () => {

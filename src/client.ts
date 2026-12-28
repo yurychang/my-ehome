@@ -38,7 +38,7 @@ export function readCoreState(dataDir: string): CoreStateFile | null {
   }
 }
 
-export const EXPECTED_CORE_VERSION = '0.4.0'
+export const EXPECTED_CORE_VERSION = '0.5.0'
 
 export async function checkCoreHealth(baseUrl: string, timeoutMs = 1000): Promise<boolean> {
   try {

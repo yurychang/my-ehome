@@ -1,4 +1,4 @@
-import { ipcRenderer, contextBridge } from 'electron'
+import { ipcRenderer, contextBridge, webUtils } from 'electron'
 import type { Bridge } from './model'
 
 const api: Bridge = {
@@ -6,6 +6,14 @@ const api: Bridge = {
   save: (lib) => ipcRenderer.invoke('save', lib),
   search: (q) => ipcRenderer.invoke('search', q),
   add: (name, bytes) => ipcRenderer.invoke('add', name, bytes),
+  addFile: async (file) => {
+    const path = webUtils.getPathForFile(file)
+    // 剪貼簿等來源沒有路徑，只能傳送內容
+    return path
+      ? ipcRenderer.invoke('add-path', path, file.name)
+      : ipcRenderer.invoke('add', file.name, new Uint8Array(await file.arrayBuffer()))
+  },
+  openFile: (a) => ipcRenderer.invoke('open-file', a),
   download: (a) => ipcRenderer.invoke('download', a),
   open: (url) => ipcRenderer.invoke('url', url),
   folder: () => ipcRenderer.invoke('folder'),

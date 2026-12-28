@@ -2319,3 +2319,89 @@ button, input, select, textarea, .tabChip, .tabPicker, .resizer, .overlay, .floa
     box-shadow: 8px 8px 24px var(--shade);
   }
 }
+
+/* 獨立檔案 */
+.fileView {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.filePreview {
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+  align-self: flex-start;
+  border-radius: 7px;
+}
+.fileView audio {
+  width: 100%;
+}
+.fileView .pdfPreview {
+  height: 74vh;
+}
+.fileCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 36px 20px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  background: var(--side);
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.fileCard svg {
+  width: 32px;
+  height: 32px;
+  color: var(--muted);
+}
+.fileMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.fileActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fileActions button {
+  background: var(--side);
+}
+.cloudNote {
+  color: var(--ink);
+}
+.fileDescription {
+  field-sizing: content;
+  min-height: 72px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--stroke);
+  border-radius: 7px;
+  background: var(--raw);
+  color: var(--txt);
+  font: inherit;
+  resize: vertical;
+}
+.embedCard .filePreview {
+  max-height: 420px;
+}
+.embedCard audio {
+  width: 100%;
+}
+nav.fileDrop {
+  box-shadow: inset 0 0 0 1px var(--ink);
+}
+.purgeList {
+  margin: 10px 0 16px;
+  padding-left: 20px;
+}
+.dialogActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

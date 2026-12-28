@@ -114,7 +114,7 @@ try {
   await action('新增區塊')
   await action('筆記連結')
   await click('.options button')
-  await w.locator('input[type=file]').setInputFiles(resolve('.test-data/desk.png'))
+  await w.locator('main input[type=file]').setInputFiles(resolve('.test-data/desk.png'))
   await w.waitForFunction(() => document.querySelector('figure img')?.naturalWidth > 0)
   await action('新增區塊')
   await action('表格')

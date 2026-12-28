@@ -9,13 +9,24 @@ import {
   statSync,
   readdirSync,
   rmSync,
+  openSync,
+  readSync,
+  closeSync,
+  createReadStream,
+  createWriteStream,
 } from 'node:fs'
+import { stat, statfs } from 'node:fs/promises'
+import { hostname } from 'node:os'
+import type { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { join } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import {
   defaults,
+  entryAssets,
   expire,
+  safeFileName,
   searchable,
   entry,
   uid,
@@ -23,6 +34,7 @@ import {
   type Actor,
   type AgentConfig,
   type Asset,
+  type AssetHolder,
   type AssetMeta,
   type AuditEntry,
   type BatchRecord,
@@ -43,6 +55,7 @@ import {
   type TemplateItem,
   type TombstoneRecord,
 } from './model.ts'
+import { detectMime } from './mime.ts'
 
 function atomic(path: string, data: string | Uint8Array) {
   writeFileSync(path + '.tmp', data, { flush: true })
@@ -88,7 +101,11 @@ export type SyncBaseState = {
   baseTombstones: Record<string, TombstoneRecord>
   remoteEtag: string | null
   pendingOpIds: string[]
+  /** 上次同步後遠端已知的原檔。值為 null 代表已上傳，否則為持有裝置。 */
+  remoteAssets?: Record<string, AssetHolder | null>
 }
+
+const SCHEMA_VERSION = 2
 
 const DEFAULT_SYNC_CONFIG: SyncConfig = {
   provider: 'none',
@@ -124,6 +141,7 @@ export class LibraryStore {
   recentSelfWrites = new Map<string, { hash: string; at: number }>()
   /** Test hook: simulate recovery point directory failure if set. */
   recoveryPointDirOverride?: string
+  private purgedAssets = new Set<string>()
 
   constructor(dir: string) {
     this.dir = dir
@@ -139,7 +157,27 @@ export class LibraryStore {
       this.secret = randomBytes(32).toString('hex')
       atomic(secretFile, this.secret)
     }
+    // 上次中斷的傳輸不可能續寫，直接清除
+    rmSync(this.incomingDir(), { recursive: true, force: true })
+    mkdirSync(this.incomingDir(), { recursive: true })
+    const purgedFile = join(dir, '.local', 'purged-assets.json')
+    if (existsSync(purgedFile)) this.purgedAssets = new Set(JSON.parse(readFileSync(purgedFile, 'utf8')))
     this.db = this.openIndexDb()
+  }
+
+  private incomingDir() {
+    return join(this.dir, '.local', 'incoming')
+  }
+
+  /** 傳輸中的暫存檔。完成後才移入 assets/，因此不會出現不完整的原檔。 */
+  incomingPath() {
+    return join(this.incomingDir(), uid())
+  }
+
+  /** 標示原檔持有者的本機裝置。識別碼不透露本機金鑰。 */
+  get device(): AssetHolder {
+    const id = createHash('sha256').update('device|' + this.secret).digest('hex').slice(0, 16)
+    return { id, name: hostname() || '另一台裝置' }
   }
 
   private openIndexDb(): DatabaseSync {
@@ -201,49 +239,157 @@ export class LibraryStore {
         /[\\/:*?"<>|]/g,
         '_',
       ),
-      mime: meta?.mime || this.assetsMeta[expectedHash]?.mime || this.detectMime(data),
+      mime: meta?.mime || this.assetsMeta[expectedHash]?.mime || detectMime(data),
       size: data.byteLength,
     }
     this.assetsMeta[expectedHash] = fullMeta
     return fullMeta
   }
 
-  private detectMime(data: Uint8Array, name = ''): string {
-    const sig = Buffer.from(data.subarray(0, 12)).toString('hex')
-    if (sig.startsWith('89504e470d0a1a0a')) return 'image/png'
-    if (sig.startsWith('ffd8ff')) return 'image/jpeg'
-    if (sig.startsWith('47494638')) return 'image/gif'
-    if (sig.startsWith('52494646') && sig.endsWith('57454250')) return 'image/webp'
-    if (sig.startsWith('52494646') && sig.endsWith('57415645')) return 'audio/wav'
-    if (sig.startsWith('25504446')) return 'application/pdf'
-    if (sig.startsWith('494433') || sig.startsWith('fffb') || sig.startsWith('fff3')) return 'audio/mpeg'
-    if (sig.startsWith('4f676753')) return 'audio/ogg'
-    if (sig.startsWith('1a45dfa3')) {
-      return /\.(webm|mp4|mkv|mov)$/i.test(name) && !/voice|audio|rec/i.test(name)
-        ? 'video/webm'
-        : 'audio/webm'
+  /** 將已校驗的暫存檔移入 assets/。 */
+  adoptAsset(tmp: string, hash: string, meta: Partial<AssetMeta> = {}): AssetMeta {
+    const file = this.asset(hash)
+    if (existsSync(file)) rmSync(tmp, { force: true })
+    else renameSync(tmp, file)
+    const known = this.assetsMeta[hash]
+    const { holder: _holder, ...rest } = { ...known, ...meta }
+    const full: AssetMeta = {
+      ...rest,
+      hash,
+      name: safeFileName(meta.name || known?.name || hash.slice(0, 12)),
+      mime: meta.mime || known?.mime || this.sniffAsset(hash, meta.name),
+      size: statSync(file).size,
+      ...(known?.holder ? { holder: known.holder } : {}),
     }
-    if (sig.slice(8, 16) === '66747970') {
-      return /\.(m4a|aac)$/i.test(name) ? 'audio/mp4' : 'video/mp4'
+    this.assetsMeta[hash] = full
+    return full
+  }
+
+  sniffAsset(hash: string, name = ''): string {
+    const head = Buffer.alloc(12)
+    const fd = openSync(this.asset(hash), 'r')
+    try {
+      return detectMime(head.subarray(0, readSync(fd, head, 0, 12, 0)), name)
+    } finally {
+      closeSync(fd)
     }
-    const lower = name.toLowerCase()
-    if (lower.endsWith('.mp3')) return 'audio/mpeg'
-    if (lower.endsWith('.wav')) return 'audio/wav'
-    if (lower.endsWith('.ogg')) return 'audio/ogg'
-    if (lower.endsWith('.m4a')) return 'audio/mp4'
-    if (lower.endsWith('.mp4')) return 'video/mp4'
-    if (lower.endsWith('.webm')) return 'video/webm'
-    if (lower.endsWith('.pdf')) return 'application/pdf'
-    return 'application/octet-stream'
+  }
+
+  /** 邊接收邊寫入並計算雜湊，記憶體用量不隨檔案大小增加。 */
+  async addStream(name: string, source: Readable, size = 0): Promise<Asset> {
+    const free = await statfs(this.dir)
+    if (size > free.bavail * free.bsize) throw Error('磁碟空間不足，無法放入檔案')
+    const tmp = this.incomingPath()
+    const hash = createHash('sha256')
+    try {
+      await pipeline(
+        source,
+        async function* (chunks: AsyncIterable<Buffer>) {
+          for await (const chunk of chunks) {
+            hash.update(chunk)
+            yield chunk
+          }
+        },
+        createWriteStream(tmp, { flush: true }),
+      )
+      const digest = hash.digest('hex')
+      const existing = this.assetsMeta[digest]
+      const meta = this.adoptAsset(tmp, digest, { name })
+      const asset = { hash: digest, name: meta.name, mime: this.sniffAsset(digest, name), size: meta.size }
+      this.assetsMeta[digest] = existing ? { ...existing, size: meta.size } : { ...meta, mime: asset.mime }
+      return asset
+    } catch (err) {
+      rmSync(tmp, { force: true })
+      if ((err as NodeJS.ErrnoException).code === 'ENOSPC') throw Error('磁碟空間不足，無法放入檔案')
+      throw err
+    }
+  }
+
+  async addPath(path: string, name: string): Promise<Asset> {
+    const info = await stat(path)
+    if (!info.isFile()) throw Error('只能放入檔案，尚不支援整個資料夾')
+    return this.addStream(name, createReadStream(path), info.size)
+  }
+
+  // --- 原檔清理 ---
+
+  /** 仍需要這些原檔的地方。歷史中已手動刪除的版本不算。 */
+  private referencedAssets(hashes: string[], items: Entry[]): Set<string> {
+    const found = new Set<string>()
+    const scan = (text: string, except?: string[]) => {
+      for (const h of hashes) if (!found.has(h) && !except?.includes(h) && text.includes(h)) found.add(h)
+    }
+    const scanFile = (file: string, except?: string[]) => {
+      if (existsSync(file)) scan(readFileSync(file, 'utf8'), except)
+    }
+    const ids = new Set(items.map((n) => n.id))
+    for (const n of items) {
+      const own = entryAssets(n).map((a) => a.hash)
+      for (const h of own) if (hashes.includes(h)) found.add(h)
+      scanFile(this.historyPath(n.id), n.purgedContent)
+    }
+    scan(JSON.stringify(this.templates))
+    // 已永久刪除的項目無法再由批次復原，不必保留原檔
+    const purged = new Map(items.map((n) => [n.id, n.purgedContent]))
+    for (const b of this.loadBatches())
+      for (const i of b.items) if (ids.has(i.noteId)) scan(JSON.stringify(i), purged.get(i.noteId))
+    scanFile(join(this.dir, '.local', 'quick-draft.json'))
+    scanFile(join(this.dir, '.local', 'conflicts.json'))
+    for (const rp of this.listRecoveryPoints()) scanFile(join(this.recoveryRootDir(), rp.id, 'snapshot.json'))
+    return found
+  }
+
+  /** 清理候選原檔中已無任何使用處者，並記下待同步端一併清理。 */
+  private sweepAssets(candidates: Iterable<string>, items: Entry[]) {
+    const hashes = [...new Set(candidates)].filter((h) => this.assetsMeta[h] || this.hasAssetFile(h))
+    if (!hashes.length) return
+    const used = this.referencedAssets(hashes, items)
+    for (const h of hashes) {
+      if (used.has(h)) continue
+      this.removeAssetFile(h)
+      delete this.assetsMeta[h]
+      this.purgedAssets.add(h)
+    }
+    this.savePurgedAssets()
+  }
+
+  private removeAssetFile(hash: string) {
+    try {
+      rmSync(this.asset(hash), { force: true })
+    } catch {
+      // Windows 上使用中的檔案可能暫時無法刪除，下次啟動或同步時再試
+    }
+  }
+
+  private savePurgedAssets() {
+    atomic(join(this.dir, '.local', 'purged-assets.json'), JSON.stringify([...this.purgedAssets]))
+  }
+
+  /** 可從同步端清理的原檔。之後又被使用的會先排除。 */
+  takePurgedAssets(items: Entry[]): string[] {
+    const all = [...this.purgedAssets]
+    if (!all.length) return []
+    const used = this.referencedAssets(all, items)
+    for (const h of all) {
+      if (used.has(h)) this.purgedAssets.delete(h)
+      else this.removeAssetFile(h)
+    }
+    return [...this.purgedAssets]
+  }
+
+  clearPurgedAssets(hashes: string[]) {
+    if (!hashes.length) return
+    for (const h of hashes) this.purgedAssets.delete(h)
+    this.savePurgedAssets()
   }
 
   add(name: string, data: Uint8Array): Asset {
     const hash = createHash('sha256').update(data).digest('hex')
     const file = this.asset(hash)
     if (!existsSync(file)) atomic(file, data)
-    const mime = this.detectMime(data, name)
-    const safeName = name.replace(/[\\/:*?"<>|]/g, '_')
-    this.assetsMeta[hash] = { hash, name: safeName, mime, size: data.byteLength }
+    const mime = detectMime(data, name)
+    const safeName = safeFileName(name)
+    this.assetsMeta[hash] = { ...this.assetsMeta[hash], hash, name: safeName, mime, size: data.byteLength }
     return { hash, name: safeName, mime, size: data.byteLength }
   }
 
@@ -297,14 +443,14 @@ export class LibraryStore {
     const root: Root = existsSync(file)
       ? JSON.parse(readFileSync(file, 'utf8'))
       : {
-          schemaVersion: 1,
+          schemaVersion: SCHEMA_VERSION,
           rootId: uid(),
           ids: [],
           sharedPrefs: { retention: defaults.retention },
           tombstones: {},
           assetsMeta: {},
         }
-    if (root.schemaVersion !== 1) throw Error('版本不相容')
+    if (root.schemaVersion !== 1 && root.schemaVersion !== SCHEMA_VERSION) throw Error('版本不相容')
     this.rootId = root.rootId || uid()
     this.tombstones = root.tombstones ? { ...root.tombstones } : {}
     this.assetsMeta = root.assetsMeta ? { ...root.assetsMeta } : {}
@@ -315,19 +461,7 @@ export class LibraryStore {
       const n = JSON.parse(readFileSync(this.path(id), 'utf8'))
       if (n.id !== id || !Array.isArray(n.blocks)) throw Error('筆記無法讀取')
       // Backfill asset metadata from blocks if present locally
-      for (const b of n.blocks) {
-        if (b.asset && !this.assetsMeta[b.asset.hash]) {
-          const size = this.hasAssetFile(b.asset.hash)
-            ? statSync(this.asset(b.asset.hash)).size
-            : (b.asset.size ?? 0)
-          this.assetsMeta[b.asset.hash] = {
-            hash: b.asset.hash,
-            name: b.asset.name,
-            mime: b.asset.mime,
-            size,
-          }
-        }
-      }
+      this.backfillAssetMeta(n)
       return n
     })
 
@@ -364,7 +498,16 @@ export class LibraryStore {
     if (!existsSync(file) || lib.items.length !== items.length || needsMigration) {
       this.save(lib, { recordHistory: !needsMigration })
     }
+    this.takePurgedAssets(lib.items)
     return lib
+  }
+
+  private backfillAssetMeta(n: Entry) {
+    for (const a of entryAssets(n)) {
+      if (this.assetsMeta[a.hash]) continue
+      const size = this.hasAssetFile(a.hash) ? statSync(this.asset(a.hash)).size : (a.size ?? 0)
+      this.assetsMeta[a.hash] = { hash: a.hash, name: a.name, mime: a.mime, size }
+    }
   }
 
   save(
@@ -379,25 +522,20 @@ export class LibraryStore {
     const prevRevs = new Map(this.previous)
 
     // Sync asset metadata from current blocks
-    for (const n of writes) {
-      for (const b of n.blocks) {
-        if (b.asset && !this.assetsMeta[b.asset.hash]) {
-          const size = this.hasAssetFile(b.asset.hash)
-            ? statSync(this.asset(b.asset.hash)).size
-            : (b.asset.size ?? 0)
-          this.assetsMeta[b.asset.hash] = {
-            hash: b.asset.hash,
-            name: b.asset.name,
-            mime: b.asset.mime,
-            size,
-          }
-        }
-      }
+    for (const n of writes) this.backfillAssetMeta(n)
+
+    // 永久刪除的項目連同歷史一併移除，原檔則在確認沒有其他使用處後清理
+    const purged = removed.filter((id) => this.tombstones[id])
+    const candidates = writes.flatMap((n) => n.purgedContent || [])
+    for (const id of purged) {
+      if (existsSync(this.path(id)))
+        candidates.push(...entryAssets(JSON.parse(readFileSync(this.path(id), 'utf8'))).map((x) => x.hash))
+      for (const r of this.loadRevisions(id)) candidates.push(...entryAssets(r.snapshot).map((x) => x.hash))
     }
 
     const { shared, device } = splitPrefs(lib.prefs)
     const root: Root = {
-      schemaVersion: 1,
+      schemaVersion: SCHEMA_VERSION,
       rootId: this.rootId || (this.rootId = uid()),
       ids,
       sharedPrefs: shared,
@@ -425,12 +563,14 @@ export class LibraryStore {
           at: n.updated || Date.now(),
           actor,
           ...(meta?.batchId ? { batchId: meta.batchId } : {}),
-          summary: meta?.summary || (prevRevs.has(n.id) ? '更新筆記' : '建立筆記'),
+          summary: meta?.summary || (prevRevs.has(n.id) ? '更新' : '建立') + (n.file ? '檔案' : '筆記'),
           snapshot: structuredClone(n),
         }
         this.appendRevision(rec)
       }
     }
+    for (const id of purged) rmSync(this.historyPath(id), { force: true })
+    this.sweepAssets(candidates, lib.items)
   }
 
   /**

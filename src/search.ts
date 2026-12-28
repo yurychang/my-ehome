@@ -1,5 +1,6 @@
 import {
   below,
+  fileKind,
   filterTableRows,
   hasPrivateContent,
   label,
@@ -187,7 +188,7 @@ export function computeBacklinks(
             sourceTitle: label(note),
             blockId: b.id,
             kind: b.type,
-            snippet: b.type === 'embed' ? '同步嵌入此筆記' : '連結至此筆記',
+            snippet: b.type === 'embed' ? '嵌入此項目' : '連結至此項目',
           })
         }
       }
@@ -241,6 +242,7 @@ function flattenProjectedBlockText(pb: ProjectedBlock): string {
   if (pb.location?.name) parts.push(pb.location.name)
   if (pb.location?.address) parts.push(pb.location.address)
   if (pb.cells) parts.push(pb.cells.flat().join(' '))
+  if (pb.embedded?.file) parts.push(pb.embedded.title, pb.embedded.description)
   if (pb.embedded?.status === 'ok' && pb.embedded.blocks) {
     for (const eb of pb.embedded.blocks) parts.push(flattenProjectedBlockText(eb))
   }
@@ -267,6 +269,7 @@ function flattenUserBlockText(b: Block, items: Entry[], depth = 0): string {
   if (b.type === 'embed' && depth < 1) {
     const resolved = resolveEmbedForUser(items, b.target, b.targetBlockId)
     if (resolved.status === 'ok') {
+      if (resolved.sourceNote.file) parts.push(label(resolved.sourceNote), resolved.sourceNote.description)
       for (const sb of resolved.blocks) parts.push(flattenUserBlockText(sb, items, depth + 1))
     }
   }
@@ -382,7 +385,12 @@ export function runCompoundSearch(
     if (filter.createdBy && (note.createdBy || 'Peter').toLowerCase() !== filter.createdBy.toLowerCase()) continue
     if (filter.dateFrom !== undefined && note.updated < filter.dateFrom && note.created < filter.dateFrom) continue
     if (filter.dateTo !== undefined && note.updated > filter.dateTo && note.created > filter.dateTo) continue
-    if (filter.blockType && !noteHasBlockType(note.blocks, filter.blockType, allowPrivate)) continue
+    if (
+      filter.blockType &&
+      !(note.file && fileKind(note.file) === filter.blockType) &&
+      !noteHasBlockType(note.blocks, filter.blockType, allowPrivate)
+    )
+      continue
     if (filter.hasUnchecked && !noteHasUnchecked(note.blocks, allowPrivate)) continue
     if (filter.linkedTo && !noteLinksTo(note, filter.linkedTo, allowPrivate)) continue
     if (filter.property && !matchesProperty(note, filter.property)) continue
@@ -412,6 +420,9 @@ export function runCompoundSearch(
     const propText = [
       ...Object.entries(note.properties || {}).map(([k, v]) => `${k} ${v}`),
       ...Object.entries(note.typedProperties || {}).map(([k, v]) => `${k} ${String(v.value ?? '')}`),
+      // 能走到這裡的檔案都已通過授權判斷
+      note.file?.name || '',
+      note.description || '',
     ].join(' ')
 
     let fullText = ''
@@ -445,7 +456,7 @@ export function runCompoundSearch(
               ? 'ocr'
               : 'block'
         } else {
-          snippet = [proj.title, ...proj.tags].filter(Boolean).join(' ')
+          snippet = [proj.title, proj.description, ...proj.tags].filter(Boolean).join(' ')
           matchSource = 'title'
         }
       } else if (!snippet) {
@@ -473,7 +484,7 @@ export function runCompoundSearch(
               ? 'ocr'
               : 'block'
         } else {
-          snippet = [note.title, ...note.tags].filter(Boolean).join(' ')
+          snippet = [note.title, note.description, ...note.tags].filter(Boolean).join(' ')
           matchSource = 'title'
         }
       } else if (!snippet) {

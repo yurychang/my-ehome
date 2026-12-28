@@ -529,7 +529,7 @@ async function handleRequest(req: RpcRequest) {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {}, resources: {} },
-            serverInfo: { name: 'my-ehome-mcp', version: '0.4.0' },
+            serverInfo: { name: 'my-ehome-mcp', version: '0.5.0' },
           },
         })
       case 'ping':

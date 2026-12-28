@@ -1,5 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
+import { parseRange } from './asset-response.ts'
 import { CoreError, CoreService } from './core.ts'
 import type { GoogleTokens } from './google-oauth.ts'
 import type {
@@ -93,6 +97,44 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   }
 }
 
+function uploadName(req: IncomingMessage): string {
+  const raw = String(req.headers['x-filename'] || 'file')
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+async function sendFile(
+  req: IncomingMessage,
+  res: ServerResponse,
+  file: { path: string; mime: string; name: string },
+) {
+  const { size } = await stat(file.path)
+  const part = parseRange(req.headers.range, size)
+  if (part === null) {
+    res.writeHead(416, { 'content-range': `bytes */${size}` })
+    res.end()
+    return
+  }
+  const [start, end] = part || [0, size - 1]
+  res.writeHead(part ? 206 : 200, {
+    'content-type': file.mime,
+    'content-length': end - start + 1,
+    'content-disposition': `inline; filename="${encodeURIComponent(file.name)}"`,
+    'accept-ranges': 'bytes',
+    'cache-control': 'no-store',
+    ...(part ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}),
+  })
+  if (!size) {
+    res.end()
+    return
+  }
+  // 對方提前中斷時只需關閉來源檔案
+  await pipeline(createReadStream(file.path, { start, end }), res).catch(() => res.destroy())
+}
+
 function parseBearer(req: IncomingMessage): string | undefined {
   const header = req.headers.authorization
   if (!header || !header.startsWith('Bearer ')) return undefined
@@ -141,7 +183,7 @@ export async function startCoreHttpServer(
       const baseUrl = `http://${host}:${actualPort}`
 
       if (method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.4.0' })
+        return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.5.0' })
       }
 
       if (method === 'GET' && path === '/api/v1/openapi.json') {
@@ -157,7 +199,7 @@ export async function startCoreHttpServer(
         }
         const sub = path.slice('/internal'.length)
         if (method === 'GET' && sub === '/ping') {
-          return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.4.0' })
+          return sendJson(res, 200, { ok: true, pid: process.pid, version: '0.5.0' })
         }
         if (method === 'GET' && sub === '/library') return sendJson(res, 200, core.userLoad())
         if (method === 'PUT' && sub === '/library') {
@@ -170,9 +212,12 @@ export async function startCoreHttpServer(
           return sendJson(res, 200, core.userSearch(String(body.query || '')))
         }
         if (method === 'POST' && sub === '/assets') {
+          const size = Number(req.headers['content-length']) || 0
+          return sendJson(res, 200, await core.userAddAssetStream(uploadName(req), req, size))
+        }
+        if (method === 'POST' && sub === '/assets/from-path') {
           const body = await readJsonBody(req)
-          const bytes = Buffer.from(String(body.dataBase64 || ''), 'base64')
-          return sendJson(res, 200, core.userAddAsset(String(body.name || 'file'), bytes))
+          return sendJson(res, 200, await core.userAddAssetPath(String(body.path || ''), String(body.name || 'file')))
         }
         let m = sub.match(/^\/notes\/([^/]+)\/revisions$/)
         if (method === 'GET' && m) {
@@ -594,9 +639,8 @@ export async function startCoreHttpServer(
           const data = Buffer.from(String(body.dataBase64 || ''), 'base64')
           return sendJson(res, 201, core.agentUploadAsset(agent, String(body.name || 'asset.bin'), data))
         } else {
-          const data = await readRawBody(req)
-          const rawName = String(req.headers['x-filename'] || 'asset.bin')
-          return sendJson(res, 201, core.agentUploadAsset(agent, decodeURIComponent(rawName), data))
+          const size = Number(req.headers['content-length']) || 0
+          return sendJson(res, 201, await core.agentUploadAssetStream(agent, uploadName(req), req, size))
         }
       }
       m = sub.match(/^\/assets\/([^/]+)$/)
@@ -605,14 +649,22 @@ export async function startCoreHttpServer(
       }
       m = sub.match(/^\/assets\/([^/]+)\/content$/)
       if (m && method === 'GET') {
-        const content = core.agentReadAssetContent(agent, decodeURIComponent(m[1]))
-        res.writeHead(200, {
-          'content-type': content.mime,
-          'content-disposition': `inline; filename="${encodeURIComponent(content.name)}"`,
-          'cache-control': 'no-store',
-        })
-        res.end(content.data)
-        return
+        return await sendFile(req, res, core.agentReadAssetContent(agent, decodeURIComponent(m[1])))
+      }
+
+      // Files
+      if (method === 'POST' && sub === '/files') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 201, core.agentCreateFile(agent, body as never, idemKey))
+      }
+      m = sub.match(/^\/files\/([^/]+)\/content$/)
+      if (m && method === 'PUT') {
+        const body = await readJsonBody(req)
+        return sendJson(
+          res,
+          200,
+          core.agentReplaceFile(agent, decodeURIComponent(m[1]), body as never, ifMatch, idemKey),
+        )
       }
 
       // Batches
@@ -712,9 +764,12 @@ export async function startCoreHttpServer(
 
       throw new CoreError(404, 'NOT_FOUND', '找不到指定的 API 端點')
     } catch (err) {
-      sendError(res, err)
+      if (res.headersSent) res.destroy()
+      else sendError(res, err)
     }
   })
+  // 大檔案傳輸可能超過預設的五分鐘
+  server.requestTimeout = 0
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

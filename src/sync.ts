@@ -577,6 +577,7 @@ export class SyncEngine {
       pendingChanges,
       conflictCount: this.conflicts.length,
       missingAssets,
+      assetStates: {},
       failedItems: structuredClone(this.failedItems),
       lastError: this.lastError,
       plaintextAcknowledged: this.config.plaintextAcknowledged,

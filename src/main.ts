@@ -1,5 +1,7 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, shell, globalShortcut, Tray, Menu, nativeImage } from 'electron'
-import { readFileSync, writeFileSync, copyFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmod, copyFile, mkdir, readdir, rm } from 'node:fs/promises'
+import { request } from 'node:http'
 import { join, basename, extname } from 'node:path'
 import {
   checkCoreHealth,
@@ -8,7 +10,9 @@ import {
   stopCoreDaemon,
   type CoreStateFile,
 } from './client'
+import { assetResponse } from './asset-response'
 import { authorizeGoogle, googleClient } from './google-oauth'
+import { canOpenExternally, safeFileName } from './model'
 import type {
   Asset,
   CompoundSearchFilter,
@@ -24,6 +28,25 @@ import type {
   SyncInitialMode,
 } from './model'
 
+/** 不使用 fetch: 其五分鐘的回應逾時會中斷大檔案與長時間的同步。 */
+function sendRequest(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body?: string | Uint8Array,
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request(url, { method, headers }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+}
+
 app.setName('My EHome')
 if (process.env.EHOME_TEST_DIR) app.setPath('userData', process.env.EHOME_TEST_DIR)
 
@@ -31,7 +54,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   protocol.registerSchemesAsPrivileged([
-    { scheme: 'ehome-asset', privileges: { standard: true, secure: true } },
+    { scheme: 'ehome-asset', privileges: { standard: true, secure: true, stream: true } },
   ])
 
   app
@@ -42,11 +65,29 @@ if (!app.requestSingleInstanceLock()) {
         port: process.env.EHOME_TEST_DIR ? 0 : undefined,
       })
 
+      const openedDir = join(app.getPath('userData'), 'opened')
+      // 上次開啟的唯讀副本。仍被其他程式使用的留待下次清除
+      void (async () => {
+        for (const d of await readdir(openedDir).catch(() => [])) {
+          for (const f of await readdir(join(openedDir, d)).catch(() => []))
+            await chmod(join(openedDir, d, f), 0o666).catch(() => {})
+          await rm(join(openedDir, d), { recursive: true, force: true }).catch(() => {})
+        }
+      })()
+
+      function assetPath(a: Asset) {
+        if (!/^[0-9a-f]{64}$/.test(a.hash)) throw new Error('無效附件')
+        const path = join(dataDir, 'assets', a.hash)
+        if (!existsSync(path)) throw new Error('原檔不在這台裝置')
+        return path
+      }
+
       async function internalCall<T>(
         method: string,
         path: string,
         body?: unknown,
         retried = false,
+        filename?: string,
       ): Promise<T> {
         if (!coreState || !(await checkCoreHealth(coreState.baseUrl, 400))) {
           const fresh = readCoreState(dataDir)
@@ -59,31 +100,30 @@ if (!app.requestSingleInstanceLock()) {
         const headers: Record<string, string> = {
           'x-ehome-internal': coreState.internalSecret,
         }
-        let payload: string | undefined
-        if (body !== undefined) {
+        let payload: string | Uint8Array | undefined
+        if (body instanceof Uint8Array) {
+          headers['x-filename'] = encodeURIComponent(filename || 'file')
+          headers['content-length'] = String(body.byteLength)
+          payload = body
+        } else if (body !== undefined) {
           headers['content-type'] = 'application/json'
           payload = JSON.stringify(body)
         }
-        const res = await fetch(`${coreState.baseUrl}/internal${path}`, {
-          method,
-          headers,
-          body: payload,
-        })
+        const res = await sendRequest(`${coreState.baseUrl}/internal${path}`, method, headers, payload)
         if (res.status === 401 && !retried) {
           // Daemon may have restarted with a fresh internalSecret -> reload core.json and retry once
           const fresh = readCoreState(dataDir)
           if (fresh && fresh.internalSecret !== coreState.internalSecret) {
             coreState = fresh
-            return internalCall<T>(method, path, body, true)
+            return internalCall<T>(method, path, body, true, filename)
           }
           coreState = await ensureCoreDaemon(dataDir, {
             port: process.env.EHOME_TEST_DIR ? 0 : undefined,
           })
-          return internalCall<T>(method, path, body, true)
+          return internalCall<T>(method, path, body, true, filename)
         }
-        const text = await res.text()
-        const json = text ? JSON.parse(text) : null
-        if (!res.ok) {
+        const json = res.text ? JSON.parse(res.text) : null
+        if (res.status < 200 || res.status >= 300) {
           throw new Error(json?.error?.message || `核心請求失敗 (${res.status})`)
         }
         return json as T
@@ -165,6 +205,7 @@ if (!app.requestSingleInstanceLock()) {
           contextIsolation: true,
           nodeIntegration: false,
           sandbox: true,
+          plugins: true,
         },
       })
       setupWindow(win)
@@ -177,11 +218,7 @@ if (!app.requestSingleInstanceLock()) {
       protocol.handle('ehome-asset', (req) => {
         const hash = new URL(req.url).hostname
         if (!/^[0-9a-f]{64}$/.test(hash)) return new Response(null, { status: 404 })
-        try {
-          return new Response(readFileSync(join(dataDir, 'assets', hash)))
-        } catch {
-          return new Response(null, { status: 404 })
-        }
+        return assetResponse(join(dataDir, 'assets', hash), req.headers.get('range'))
       })
 
       // Core Phase 1 IPC via Core Daemon
@@ -189,16 +226,33 @@ if (!app.requestSingleInstanceLock()) {
       ipcMain.handle('save', (_, lib: Library) => internalCall('PUT', '/library', lib))
       ipcMain.handle('search', (_, q: string) => internalCall('POST', '/search', { query: q }))
       ipcMain.handle('add', (_, name: string, data: Uint8Array) =>
-        internalCall('POST', '/assets', {
-          name,
-          dataBase64: Buffer.from(data).toString('base64'),
-        }),
+        internalCall('POST', '/assets', new Uint8Array(data), false, name),
+      )
+      ipcMain.handle('add-path', (_, path: string, name: string) =>
+        internalCall('POST', '/assets/from-path', { path, name }),
       )
       ipcMain.handle('folder', () => shell.openPath(dataDir))
       ipcMain.handle('download', async (_, a: Asset) => {
-        if (!/^[0-9a-f]{64}$/.test(a.hash)) throw new Error('無效附件')
+        const source = assetPath(a)
         const result = await dialog.showSaveDialog(win, { defaultPath: basename(a.name) })
-        if (result.filePath) copyFileSync(join(dataDir, 'assets', a.hash), result.filePath)
+        if (result.filePath) await copyFile(source, result.filePath)
+      })
+      ipcMain.handle('open-file', async (_, a: Asset) => {
+        const source = assetPath(a)
+        const name = safeFileName(a.name)
+        if (!canOpenExternally(name)) throw new Error('此類型的檔案只能另存，不能直接開啟')
+        const dir = join(openedDir, a.hash.slice(0, 16))
+        const copy = join(dir, name)
+        await mkdir(dir, { recursive: true })
+        const opened = existsSync(copy)
+        if (opened) await chmod(copy, 0o666)
+        // 既有副本正被其他程式使用時無法覆寫，直接沿用
+        await copyFile(source, copy).catch((err) => {
+          if (!opened) throw err
+        })
+        await chmod(copy, 0o444)
+        const problem = await shell.openPath(copy)
+        if (problem) throw new Error(problem)
       })
       ipcMain.handle('url', (_, url: string) => {
         const u = new URL(url)
@@ -421,6 +475,7 @@ if (!app.requestSingleInstanceLock()) {
             contextIsolation: true,
             nodeIntegration: false,
             sandbox: true,
+            plugins: true,
           },
         })
         setupWindow(sub)
@@ -454,6 +509,7 @@ if (!app.requestSingleInstanceLock()) {
             contextIsolation: true,
             nodeIntegration: false,
             sandbox: true,
+            plugins: true,
           },
         })
         setupWindow(quickWin)
