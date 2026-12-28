@@ -1,8 +1,8 @@
-import { app, BrowserWindow, ipcMain, dialog, protocol, shell, globalShortcut, Tray, Menu, nativeImage } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, protocol, shell, globalShortcut, Tray, Menu, nativeImage, net } from 'electron'
 import { existsSync } from 'node:fs'
-import { chmod, copyFile, mkdir, readdir, rm } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
-import { join, basename, extname } from 'node:path'
+import { join, basename, extname, dirname } from 'node:path'
 import {
   checkCoreHealth,
   ensureCoreDaemon,
@@ -13,6 +13,14 @@ import {
 import { assetResponse } from './asset-response'
 import { authorizeGoogle, googleClient } from './google-oauth'
 import { canOpenExternally, safeFileName } from './model'
+import {
+  RELEASE_API,
+  applyUpdate,
+  downloadUpdate,
+  findUpdate,
+  takeUpdateFailure,
+  type Release,
+} from './updater'
 import type {
   Asset,
   CompoundSearchFilter,
@@ -26,6 +34,7 @@ import type {
   SyncConfig,
   SyncConflictResolution,
   SyncInitialMode,
+  UpdateState,
 } from './model'
 
 /** 不使用 fetch: 其五分鐘的回應逾時會中斷大檔案與長時間的同步。 */
@@ -513,6 +522,76 @@ if (!app.requestSingleInstanceLock()) {
         openQuickNoteWindow()
       })
 
+      // 版本更新。測試時以 EHOME_UPDATE_API 指向假的發布來源。
+      const testApi = process.env.EHOME_TEST_DIR ? process.env.EHOME_UPDATE_API : undefined
+      const updateDir = join(app.getPath('userData'), 'update')
+      const updateLog = join(updateDir, 'failed.txt')
+      const installDir = dirname(app.getPath('exe'))
+      const fetcher = (url: string, init?: RequestInit) => net.fetch(url, init)
+      let release: Release | null = null
+      let pendingSource: string | null = null
+      let update: UpdateState = {
+        current: app.getVersion(),
+        supported: app.isPackaged && process.platform === 'win32',
+        phase: 'idle',
+      }
+      function publishUpdate(patch: Partial<UpdateState>) {
+        update = { ...update, ...patch }
+        for (const w of BrowserWindow.getAllWindows()) w.webContents.send('update-state', update)
+        return update
+      }
+      const updateError = (err: unknown) =>
+        publishUpdate({ phase: 'error', error: err instanceof Error ? err.message : String(err) })
+
+      async function checkForUpdate() {
+        if (!update.supported || ['checking', 'downloading', 'ready'].includes(update.phase)) return update
+        publishUpdate({ phase: 'checking', error: undefined })
+        try {
+          release = await findUpdate(update.current, fetcher, testApi || RELEASE_API)
+          return publishUpdate(
+            release ? { phase: 'available', version: release.version } : { phase: 'latest', version: undefined },
+          )
+        } catch (err) {
+          return updateError(err)
+        }
+      }
+
+      async function installUpdate() {
+        // 上次因儲存失敗而沒有關閉視窗時，直接再關閉一次
+        if (update.phase === 'ready') return win.close()
+        if (update.phase === 'downloading') return
+        if (!release) await checkForUpdate()
+        if (!release) return
+        publishUpdate({ phase: 'downloading', percent: 0, error: undefined })
+        try {
+          const probe = join(installDir, '.update-probe')
+          await writeFile(probe, '').catch(() => {
+            throw new Error('安裝資料夾無法寫入，請手動下載新版本')
+          })
+          await rm(probe, { force: true })
+          pendingSource = await downloadUpdate(release, join(updateDir, 'download'), fetcher, (percent) =>
+            publishUpdate({ percent }),
+          )
+          publishUpdate({ phase: 'ready' })
+          // 走一般的關閉流程，各視窗先儲存草稿；套用在 window-all-closed 進行
+          win.close()
+        } catch (err) {
+          updateError(err)
+        }
+      }
+
+      ipcMain.handle('update-state', () => update)
+      ipcMain.handle('update-check', () => checkForUpdate())
+      ipcMain.handle('update-install', () => installUpdate())
+
+      if (update.supported && (!process.env.EHOME_TEST_DIR || testApi)) {
+        void takeUpdateFailure(updateLog).then((reason) => {
+          if (reason) updateError(new Error(`上次更新失敗，仍使用目前版本: ${reason}`))
+          else void checkForUpdate()
+        })
+        setInterval(() => void checkForUpdate(), 6 * 60 * 60_000).unref()
+      }
+
       // Global shortcut & system tray for Quick Note (skip in isolated automated tests)
       let tray: Tray | null = null
       if (!process.env.EHOME_TEST_DIR) {
@@ -571,7 +650,19 @@ if (!app.requestSingleInstanceLock()) {
       app.on('window-all-closed', async () => {
         // Keep core daemon running after window closes per ADR 0003 & A11,
         // except during isolated automated test runs unless EHOME_KEEP_DAEMON=1.
-        if (process.env.EHOME_TEST_DIR && process.env.EHOME_KEEP_DAEMON !== '1') {
+        if (pendingSource) {
+          // 核心以同一個執行檔運作，須先結束才能覆蓋
+          const daemonPid = readCoreState(dataDir)?.pid
+          await stopCoreDaemon(dataDir).catch(() => {})
+          await applyUpdate({
+            source: pendingSource,
+            install: installDir,
+            exe: app.getPath('exe'),
+            waitFor: daemonPid ? [process.pid, daemonPid] : [process.pid],
+            log: updateLog,
+            scriptDir: updateDir,
+          }).catch((err) => dialog.showErrorBox('無法更新 My EHome', String(err)))
+        } else if (process.env.EHOME_TEST_DIR && process.env.EHOME_KEEP_DAEMON !== '1') {
           await stopCoreDaemon(dataDir).catch(() => {})
         }
         app.quit()

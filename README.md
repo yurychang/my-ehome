@@ -4,7 +4,7 @@ Windows x64 個人筆記桌面版 · Phase 4（v0.5.0）。Local First、Agent F
 
 ## 使用
 
-在已建置的專案中開啟 `release/My EHome/My EHome.exe`。若使用 `release/My-EHome-win-x64.zip`，先完整解壓縮，保留程式旁的資源與 DLL 檔。此版沒有簽章及安裝程式。
+在已建置的專案中開啟 `release/My EHome/My EHome.exe`。若使用 `release/My-EHome-win-x64.zip`，先完整解壓縮，保留程式旁的資源與 DLL 檔。此版沒有簽章及安裝程式。打包版會向 GitHub 查詢新版本，有新版時可從側欄一鍵更新，見[發布流程](docs/development/release.md#程式內更新)。v0.5.0 以前的版本須手動下載一次。
 
 | 需求 | 操作 |
 | --- | --- |

@@ -90,6 +90,14 @@ const api: Bridge = {
   quickCommit: (draft) => ipcRenderer.invoke('quick-commit', draft),
   openNoteWindow: (noteId) => ipcRenderer.invoke('open-note-window', noteId),
   openQuickWindow: () => ipcRenderer.invoke('open-quick-window'),
+  updateState: () => ipcRenderer.invoke('update-state'),
+  updateCheck: () => ipcRenderer.invoke('update-check'),
+  updateInstall: () => ipcRenderer.invoke('update-install'),
+  onUpdate: (cb) => {
+    const listener = (_: Electron.IpcRendererEvent, state: Parameters<typeof cb>[0]) => cb(state)
+    ipcRenderer.on('update-state', listener)
+    return () => ipcRenderer.removeListener('update-state', listener)
+  },
 }
 
 contextBridge.exposeInMainWorld('home', api)

@@ -1258,6 +1258,21 @@ export type Bridge = {
   quickCommit: (draft: QuickNoteDraft) => Promise<{ entry: Entry; library: Library }>
   openNoteWindow: (noteId: string) => Promise<void>
   openQuickWindow: () => Promise<void>
+  // 版本更新
+  updateState: () => Promise<UpdateState>
+  updateCheck: () => Promise<UpdateState>
+  updateInstall: () => Promise<void>
+  onUpdate: (callback: (state: UpdateState) => void) => () => void
+}
+
+export type UpdateState = {
+  current: string
+  /** 只有打包版能自行更新 */
+  supported: boolean
+  phase: 'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'ready' | 'error'
+  version?: string
+  percent?: number
+  error?: string
 }
 
 declare global {

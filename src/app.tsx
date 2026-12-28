@@ -103,6 +103,7 @@ import {
   type SyncConflict,
   type SyncStatus,
   type TemplateItem,
+  type UpdateState,
 } from './model'
 import { Editor } from './editor'
 import { FileIcon, FileView, droppedFiles, isMissing, reason } from './file-view'
@@ -290,6 +291,13 @@ function WindowControls() {
   )
 }
 
+const updateAction = (u: UpdateState) =>
+  u.phase === 'downloading'
+    ? `下載中 ${u.percent ?? 0}%`
+    : u.phase === 'ready'
+      ? '重新啟動以更新'
+      : `更新至 v${u.version}`
+
 function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId?: string }) {
   const [lib, setLib] = useState(initial),
     latest = useRef(initial)
@@ -308,6 +316,12 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
   const [subject, subjectSet] = useState(''),
     [over, overSet] = useState('')
   const [systemDark, setSystemDark] = useState(matchMedia('(prefers-color-scheme:dark)').matches)
+  const [update, setUpdate] = useState<UpdateState | null>(null)
+  useEffect(() => {
+    const off = home.onUpdate(setUpdate)
+    void home.updateState().then(setUpdate)
+    return off
+  }, [])
 
   // Phase 2 state
   const [revisions, setRevisions] = useState<RevisionRecord[]>([])
@@ -1282,6 +1296,16 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
               <Trash2 />
               垃圾桶{!!dead.length && <small>{dead.length}</small>}
             </button>
+            {update && ['available', 'downloading', 'ready'].includes(update.phase) && (
+              <button
+                className="wide"
+                disabled={update.phase === 'downloading'}
+                onClick={() => busy(home.updateInstall())}
+              >
+                <Download />
+                {updateAction(update)}
+              </button>
+            )}
             <button className="wide" onClick={() => open('設定')}>
               <Settings />
               設定
@@ -2221,6 +2245,35 @@ function App({ initial, standaloneNoteId }: { initial: Library; standaloneNoteId
                             合併
                           </button>
                         </div>
+                      </div>
+                    )}
+                    {update && (
+                      <div className="setting">
+                        <span>
+                          版本 {update.current}
+                          {update.phase === 'latest' && ' · 已是最新版本'}
+                          {update.error && ` · ${update.error}`}
+                          {!update.supported && ' · 開發版不自動更新'}
+                        </span>
+                        {update.supported &&
+                          (['available', 'downloading', 'ready'].includes(update.phase) ? (
+                            <button
+                              className="primary"
+                              disabled={update.phase === 'downloading'}
+                              onClick={() => busy(home.updateInstall())}
+                            >
+                              <Download />
+                              {updateAction(update)}
+                            </button>
+                          ) : (
+                            <button
+                              disabled={update.phase === 'checking'}
+                              onClick={() => busy(home.updateCheck().then(() => {}))}
+                            >
+                              <RotateCcw />
+                              {update.phase === 'checking' ? '檢查中' : '檢查更新'}
+                            </button>
+                          ))}
                       </div>
                     )}
                     <div className="setting">
