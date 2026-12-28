@@ -1,7 +1,7 @@
 {
   "name": "my-ehome",
   "productName": "My EHome",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "type": "module",
   "main": "build/main.cjs",
