@@ -59,7 +59,7 @@ npm run package
 
 打包後可在獨立 PowerShell 工作階段設定 `$env:PACKAGED='1'` 並執行 `node tests/smoke.mjs`、`node tests/smoke-phase2.mjs`、`node tests/smoke-phase3.mjs`、`node tests/smoke-phase4.mjs` 與 `node tests/smoke-files.mjs`。測試會在 `.test-data` 建立隔離資料與視窗截圖，不影響正式筆記。
 
-手動執行 GitHub Actions 或推送 `v*` 標籤，會先測試再發布到 GitHub Releases，見[發布流程](docs/development/release.md)。
+執行 `npm run release -- minor` 會更新版本並推送標籤，由 GitHub Actions 測試後發布到 GitHub Releases，見[發布流程](docs/development/release.md)。
 
 [完整規格](.scratch/my-ehome/spec.md) · [路線圖](docs/product/roadmap.md) · [驗收規格](docs/development/acceptance-criteria.md) · [Agent 操作指南](docs/api/agent-skill.md) · [領域詞彙](GLOSSARY.md)
 

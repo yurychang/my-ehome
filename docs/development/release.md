@@ -23,25 +23,22 @@ gh secret set EHOME_GOOGLE_CLIENT_SECRET --body $google.client_secret
 
 ## 發布新版本
 
-手動執行，由流程建立標籤:
+在 `main` 提交所有變更後執行:
 
 ```powershell
-npm version minor --no-git-tag-version
-git commit -am "發布新版本"
-git push
-gh workflow run release.yml --ref main
+npm run release -- minor
 ```
 
-最後一步也可在 GitHub 的 Actions 頁面操作。
+| 參數 | 作用 |
+| --- | --- |
+| `patch`、`minor`、`major` | 遞增版本後發布 |
+| `0.6.0-beta.1` | 指定版本。含連字號時標為預先發布版 |
+| 不帶參數 | 發布 `package.json` 目前的版本，也用於推送失敗後重試 |
+| `--dry-run` | 只檢查，不變更也不推送 |
 
-或自行建立並推送標籤:
+指令會確認分支、工作區、遠端進度與 Actions secrets，再更新版本、建立標籤，並推送 `main` 與標籤。需要已登入的 [GitHub CLI](https://cli.github.com/)。
 
-```powershell
-npm version minor
-git push --follow-tags
-```
-
-修正版將 `minor` 改為 `patch`，預先發布版改為完整版本，例如 `0.6.0-beta.1`。
+不用這個指令時，也可在 GitHub 的 Actions 頁面從 `main` 手動執行，或用 `gh workflow run release.yml --ref main`。版本須先更新並推送。
 
 失敗時先看 Actions 紀錄，視窗測試的截圖保留 7 天。若是暫時性錯誤，直接重新執行失敗的工作。需要改程式時，修正後發布下一個修正版，不移動已推送的標籤。
 
