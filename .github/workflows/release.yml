@@ -1,0 +1,131 @@
+name: 驗證與發布
+
+# 推送 main 或 PR: 檢查、測試並打包。
+# 推送 v* 標籤: 通過相同檢查後，把測過的那份 ZIP 發布到 GitHub Releases。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 確認標籤與 package.json 版本一致
+        if: github.ref_type == 'tag'
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "標籤 $env:GITHUB_REF_NAME 與 package.json 的版本 $version 不一致"
+          }
+
+      - name: 確認發布版可登入 Google Drive
+        if: github.ref_type == 'tag'
+        env:
+          CLIENT_ID: ${{ secrets.EHOME_GOOGLE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.EHOME_GOOGLE_CLIENT_SECRET }}
+        run: |
+          if (-not $env:CLIENT_ID -or -not $env:CLIENT_SECRET) {
+            throw '缺少 EHOME_GOOGLE_CLIENT_ID 或 EHOME_GOOGLE_CLIENT_SECRET，設定方式見 docs/development/release.md'
+          }
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run check
+
+      - name: 建置並打包
+        env:
+          EHOME_GOOGLE_CLIENT_ID: ${{ secrets.EHOME_GOOGLE_CLIENT_ID }}
+          EHOME_GOOGLE_CLIENT_SECRET: ${{ secrets.EHOME_GOOGLE_CLIENT_SECRET }}
+        run: npm run package
+
+      # 部分單元測試會執行 build/ 內的 CLI 與 MCP，須在建置後進行。
+      - run: npm test
+
+      # 從 ZIP 解壓縮後再測，確保測的就是要發布的內容。
+      - name: 解壓縮發布檔
+        run: |
+          Remove-Item -Recurse -Force 'release/My EHome'
+          Expand-Archive release/My-EHome-win-x64.zip release
+
+      - name: 測試打包版
+        env:
+          PACKAGED: '1'
+        run: |
+          $failed = @()
+          foreach ($test in Get-ChildItem tests/smoke*.mjs) {
+            Write-Host "::group::$($test.Name)"
+            node $test.FullName
+            if ($LASTEXITCODE) { $failed += $test.Name }
+            Write-Host '::endgroup::'
+          }
+          if ($failed) { throw "未通過: $($failed -join ', ')" }
+
+      - name: 保留失敗時的視窗截圖
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots
+          path: .test-data/*.png
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 產生 SHA-256
+        if: github.ref_type == 'tag'
+        run: |
+          $hash = (Get-FileHash release/My-EHome-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  My-EHome-win-x64.zip" | Set-Content release/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: release
+          path: |
+            release/My-EHome-win-x64.zip
+            release/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+
+      - name: 發布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tr -d '\r' < SHA256SUMS.txt | sha256sum -c -
+          flags=()
+          # 含連字號的版本 (例如 v0.6.0-beta.1) 標為預先發布版
+          [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" My-EHome-win-x64.zip SHA256SUMS.txt \
+            --verify-tag --title "My EHome $GITHUB_REF_NAME" --generate-notes "${flags[@]}"

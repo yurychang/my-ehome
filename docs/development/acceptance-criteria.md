@@ -6,7 +6,7 @@
 
 Windows x64 0.5.0，Electron 44.3.0，Node.js 24。驗收條件見[獨立檔案規格](../../.scratch/standalone-files/spec.md)，由 `tests/files.test.ts`、`tests/files-sync.test.ts`、`tests/files-exchange.test.ts` 與 `tests/smoke-files.mjs` 驗證。另以 5 GB 檔案在核心完成放入、匯出 ZIP 與匯入，雜湊一致，記憶體增幅低於 30 MB。
 
-尚未驗證: 真實 GitHub 與 Google Drive 帳號 (只使用模擬伺服器)、影片預覽、在視窗中拖入 5 GB 檔案，以及打包版。
+尚未驗證: 真實 GitHub 與 Google Drive 帳號 (只使用模擬伺服器)、影片預覽，以及在視窗中拖入 5 GB 檔案。
 
 ### P4 建置驗證
 

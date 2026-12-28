@@ -13,8 +13,8 @@ let app, w
 
 const launch = async () => {
   app = await _electron.launch({
-    executablePath: electron,
-    args: ['.'],
+    executablePath: process.env.PACKAGED ? resolve('release/My EHome/My EHome.exe') : electron,
+    args: process.env.PACKAGED ? [] : ['.'],
     env: { ...process.env, EHOME_TEST_DIR: dir },
     timeout: 18000,
   })

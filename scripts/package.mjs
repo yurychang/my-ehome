@@ -26,4 +26,5 @@ for (const lib of ['react', 'react-dom', 'scheduler', 'lucide-react']) {
   const license = readFileSync('node_modules/' + lib + '/LICENSE', 'utf8')
   writeFileSync(dir + '/LICENSE-' + lib + '.txt', license)
 }
-execFileSync('tar.exe', ['-a', '-cf', 'release/My-EHome-win-x64.zip', '-C', 'release', 'My EHome'])
+// 指定 Windows 內建的 bsdtar。PATH 上若先找到 Git 的 GNU tar，無法產生 ZIP。
+execFileSync(process.env.SystemRoot + '/System32/tar.exe', ['-a', '-cf', 'release/My-EHome-win-x64.zip', '-C', 'release', 'My EHome'])
