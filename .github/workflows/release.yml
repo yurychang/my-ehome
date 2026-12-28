@@ -1,12 +1,10 @@
 name: 驗證與發布
 
-# 推送 main 或 PR: 檢查、測試並打包。
+# 手動執行: 檢查、打包並測試，不發布。
 # 推送 v* 標籤: 通過相同檢查後，把測過的那份 ZIP 發布到 GitHub Releases。
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
   workflow_dispatch:
 
 permissions:

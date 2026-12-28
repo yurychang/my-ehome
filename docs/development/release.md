@@ -4,8 +4,10 @@
 
 | 觸發 | 執行內容 |
 | --- | --- |
-| 推送 `main`、PR 或手動執行 | 型別檢查、打包、單元測試、對打包版執行全部視窗測試 |
+| 手動執行 (選擇分支) | 型別檢查、打包、單元測試、對打包版執行全部視窗測試，不發布 |
 | 推送 `v*` 標籤 | 通過相同檢查後，將測過的 ZIP 與 SHA-256 發布到 GitHub Releases |
+
+推送 `main` 或開 PR 不會觸發。發布前想先確認，可在 GitHub 的 Actions 頁面手動執行，或用 `gh workflow run release.yml --ref main`。手動執行時若選擇 `v*` 標籤，等同推送該標籤，通過後會發布。
 
 ## 首次設定
 
@@ -17,7 +19,7 @@ gh secret set EHOME_GOOGLE_CLIENT_ID --body $google.client_id
 gh secret set EHOME_GOOGLE_CLIENT_SECRET --body $google.client_secret
 ```
 
-缺少任一項時，標籤發布會直接失敗。一般推送仍會執行，但產出的建置無法登入 Google Drive。
+缺少任一項時，標籤發布會直接失敗。對分支手動執行時仍會繼續，但該次建置無法登入 Google Drive。
 
 ## 發布新版本
 
